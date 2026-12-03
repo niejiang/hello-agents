@@ -427,7 +427,11 @@ async function send(preset?: string) {
     focusComposer()
     nextTick(resizeComposer)
     refreshProjects()
-    refreshConversations()
+    refreshConversations().then(() => {
+      // 标题由小模型在后台生成，通常在回答结束前就绪；未就绪时稍后再刷新一次。
+      const current = conversations.value.find(item => item.id === session.value)
+      if (current?.title_source === 'auto') window.setTimeout(refreshConversations, 3000)
+    })
     // 回答结束后再渲染流程图，避免对不完整的源码反复渲染。
     nextTick(() => renderDiagrams(conversation.value))
   }

@@ -52,6 +52,28 @@ class ChatStoreTests(unittest.TestCase):
         self.assertEqual(self.store.messages("c1"), [])
         self.assertEqual(self.store.turns("c1"), [])
 
+    def test_generated_title_replaces_truncated_but_not_user_rename(self):
+        """模型标题覆盖截断标题；用户改名后不再被异步生成的标题覆盖；只有第一个问题之前需要生成。"""
+        self.assertTrue(self.store.needs_generated_title("c1"))
+        self.store.save_exchange("c1", "很长的第一个问题", [{"type": "done", "answer": "答"}], None, [])
+        self.assertFalse(self.store.needs_generated_title("c1"))
+        self.assertTrue(self.store.set_generated_title("c1", "短标题"))
+        self.assertEqual(self.store.get("c1")["title"], "短标题")
+        self.store.save_exchange("c2", "问题", [{"type": "done", "answer": "答"}], None, [])
+        self.store.rename("c2", "我的名字")
+        self.assertFalse(self.store.set_generated_title("c2", "模型标题"))
+        self.assertEqual(self.store.get("c2")["title"], "我的名字")
+
+    def test_old_database_gets_title_source_column(self):
+        """旧版数据库（没有 title_source 列）打开时自动补列，原有对话视为截断标题。"""
+        import sqlite3
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.file) as conn:
+            conn.execute("CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', "
+                         "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            conn.execute("INSERT INTO conversations VALUES ('old', '旧标题', 't', 't')")
+        self.assertTrue(ChatStore(self.file).set_generated_title("old", "新标题"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,6 +107,10 @@ class ChatStore:
                 conn.execute("PRAGMA foreign_keys = ON")
                 if not self._ready:
                     conn.executescript(SCHEMA)
+                    columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
+                    if "title_source" not in columns:
+                        # 标题来源：auto（截断的问题）、model（模型生成）、user（用户改名，不再自动覆盖）。
+                        conn.execute("ALTER TABLE conversations ADD COLUMN title_source TEXT NOT NULL DEFAULT 'auto'")
                     self._ready = True
                 with conn:
                     yield conn
@@ -127,7 +131,27 @@ class ChatStore:
 
     def rename(self, conversation_id: str, title: str) -> bool:
         with self._connect() as conn:
-            cursor = conn.execute("UPDATE conversations SET title = ? WHERE id = ?", (title.strip()[:100], conversation_id))
+            cursor = conn.execute("UPDATE conversations SET title = ?, title_source = 'user' WHERE id = ?",
+                                  (title.strip()[:100], conversation_id))
+            return cursor.rowcount > 0
+
+    def needs_generated_title(self, conversation_id: str) -> bool:
+        """第一个问题之前、且标题未被用户改过时，才生成标题。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT c.title_source, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS n
+                   FROM conversations c WHERE c.id = ?""", (conversation_id,)).fetchone()
+        return row is None or (row["title_source"] == "auto" and row["n"] == 0)
+
+    def set_generated_title(self, conversation_id: str, title: str) -> bool:
+        """写入模型生成的标题；用户已改名时不覆盖（生成是异步的，可能晚于改名完成）。"""
+        stamp = now()
+        with self._connect() as conn:
+            conn.execute("INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at) VALUES (?, '', ?, ?)",
+                         (conversation_id, stamp, stamp))
+            cursor = conn.execute(
+                "UPDATE conversations SET title = ?, title_source = 'model' WHERE id = ? AND title_source = 'auto'",
+                (title, conversation_id))
             return cursor.rowcount > 0
 
     def delete(self, conversation_id: str) -> None:
@@ -138,7 +162,7 @@ class ChatStore:
         """有消息的对话，按最近更新排序；只创建未发送消息的对话不列出。"""
         with self._connect() as conn:
             rows = conn.execute(
-                """SELECT c.id, c.title, c.created_at, c.updated_at, COUNT(m.id) AS message_count
+                """SELECT c.id, c.title, c.title_source, c.created_at, c.updated_at, COUNT(m.id) AS message_count
                    FROM conversations c JOIN messages m ON m.conversation_id = c.id
                    GROUP BY c.id ORDER BY c.updated_at DESC, c.rowid DESC LIMIT ?""", (limit,)).fetchall()
         return [dict(row) for row in rows]

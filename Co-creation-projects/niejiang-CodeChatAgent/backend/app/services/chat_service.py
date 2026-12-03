@@ -11,6 +11,7 @@ from app.agents.chat_agent import Turn, create_chat_agent
 from app.projects.authorized import AuthorizedProjects
 from app.projects.permissions import PermissionBroker
 from app.projects.project_set import ProjectAccessError, ProjectSet
+from app.services.titles import create_title_generator
 from app.storage.chat_store import ChatStore, StoredTurn
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,7 @@ class CodeChatSession:
 
         try:
             yield {"type": "start"}
+            self._start_title(question)
             try:
                 for event in self.agent.run_stream(question, should_stop=stop_requested, **self.options.run_kwargs()):
                     if event["type"] == "done" and not event.get("answer", "").strip():
@@ -168,6 +170,31 @@ class CodeChatSession:
                 self._save(question, produced, answered)
             finally:
                 self._lock.release()
+
+    def _start_title(self, question: str) -> None:
+        """对话的第一个问题：后台用小模型生成标题，不拖慢回答；失败时保留截断的问题作标题。"""
+        if self.store is None:
+            return
+        try:
+            if not self.store.needs_generated_title(self.conversation_id):
+                return
+            generator = create_title_generator()
+        except Exception:
+            logger.exception("准备生成对话标题失败")
+            return
+        if generator is None:
+            return
+        store, conversation_id = self.store, self.conversation_id
+
+        def run() -> None:
+            title = generator.generate(question)
+            if title:
+                try:
+                    store.set_generated_title(conversation_id, title)
+                except Exception:
+                    logger.exception("保存对话标题失败")
+
+        threading.Thread(target=run, name="conversation-title", daemon=True).start()
 
     def _save(self, question: str, events: list[Event], answered: bool) -> None:
         """保存本轮问答。没有任何内容就出错时不保存（前端会撤回这次提问）。"""

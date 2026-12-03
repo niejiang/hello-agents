@@ -20,7 +20,7 @@ export type ChatEvent =
 export type PermissionDecision = 'allow' | 'deny' | 'timeout' | 'stopped'
 export type ProjectProfile = { name: string; path: string; stack: string[]; title: string; summary: string; top_directories: string[] }
 export type SessionProject = ProjectProfile & { alias: string; recent: boolean }
-export type Conversation = { id: string; title: string; created_at: string; updated_at: string; message_count: number }
+export type Conversation = { id: string; title: string; title_source?: 'auto' | 'model' | 'user'; created_at: string; updated_at: string; message_count: number }
 export type StoredMessage = { role: 'user'; text: string } | { role: 'assistant'; events: ChatEvent[] }
 
 /** 带 HTTP 状态码的请求错误，便于区分会话失效（404）、会话忙（409）等情况。 */

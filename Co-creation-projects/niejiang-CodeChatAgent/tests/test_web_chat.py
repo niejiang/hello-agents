@@ -62,12 +62,33 @@ class WebChatTests(unittest.TestCase):
         chats = patch('app.services.chat_service.chat_store', ChatStore(Path(self.temp.name) / 'chat.db'))
         chats.start()
         self.addCleanup(chats.stop)
+        # 导入网页模块会加载本机 .env；测试不调用真实的标题模型。
+        titles = patch('app.services.chat_service.create_title_generator', return_value=None)
+        self.title_generator = titles.start()
+        self.addCleanup(titles.stop)
 
     def create(self):
         return self.client.post('/api/sessions', json={'project_path': self.temp.name}).json()
 
     def send(self, session_id, text):
         return self.client.post(f'/api/sessions/{session_id}/messages', json={'message': text})
+
+    def test_first_question_gets_generated_title_in_background(self):
+        """第一个问题后台生成标题，写入对话列表；之后的问题不再生成。"""
+        import time
+        from app.services import chat_service
+        generator = type('Fake', (), {'calls': [], 'generate': lambda self, q: self.calls.append(q) or '登录链路分析'})()
+        self.title_generator.return_value = generator
+        session_id = self.create()['session_id']
+        self.send(session_id, '请问 PC 端手机号密码登录从前端到数据库的完整链路是怎样的？')
+        self.send(session_id, '那短信登录呢？')
+        for _ in range(50):
+            listed = chat_service.chat_store.list()
+            if listed and listed[0]['title_source'] == 'model':
+                break
+            time.sleep(0.02)
+        self.assertEqual((listed[0]['title'], listed[0]['title_source']), ('登录链路分析', 'model'))
+        self.assertEqual(len(generator.calls), 1)
 
     def test_sessions_remember_and_isolate(self):
         first, second = self.create(), self.create()
