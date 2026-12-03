@@ -311,6 +311,28 @@ class ChatAgentTests(unittest.TestCase):
         self.assertEqual(done["usage"]["requests"], 1)
         self.assertEqual(done["context"]["budget_percent"], round(100 * 500 / 128000, 1))
 
+    def test_reasoning_passed_back_within_turn_and_dropped_after(self):
+        """思考模式：思考内容以 thinking_delta 推送，同一问题内随工具调用回传，不写入下一问的历史。"""
+        thought = SimpleNamespace(content=None, tool_calls=None, reasoning_content="先搜 foo，再核对")
+        usage = SimpleNamespace(prompt_tokens=100, completion_tokens=30, prompt_tokens_details=None,
+                                completion_tokens_details=SimpleNamespace(reasoning_tokens=12))
+        completions = self.use(
+            [SimpleNamespace(choices=[SimpleNamespace(delta=thought)], usage=None),
+             *tool_round(("c1", "search_code", f'{{"query": "foo", "project": "{self.alias}"}}')),
+             SimpleNamespace(choices=[], usage=usage)],
+            [chunk("找到了")],
+            [chunk("第二问")],
+        )
+        events = self.events()
+        self.assertEqual("".join(e["text"] for e in events if e["type"] == "text_delta"), "找到了")
+        self.assertEqual([e["text"] for e in events if e["type"] == "thinking_delta"], ["先搜 foo，再核对"])
+        self.assertEqual(events[-1]["usage"]["reasoning_tokens"], 12)
+        call_message = [m for m in completions.requests[1]["messages"] if m.get("tool_calls")][0]
+        self.assertEqual(call_message["reasoning_content"], "先搜 foo，再核对")
+
+        self.events("下一问")
+        self.assertNotIn("先搜 foo", json.dumps(completions.requests[2]["messages"], ensure_ascii=False))
+
     def test_context_overflow_drops_history_and_retries_once(self):
         completions = self.use([chunk("第一轮回答")], overflow_error(), [chunk("重试成功")])
         self.events("第一问")

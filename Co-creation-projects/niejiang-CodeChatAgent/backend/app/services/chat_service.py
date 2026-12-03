@@ -112,7 +112,7 @@ class CodeChatSession:
     def ask_stream(self, question: str, should_stop: Callable[[], bool] | None = None) -> Iterator[Event]:
         """开始回答并返回事件迭代器；会话忙时立即抛出 SessionBusyError。
 
-        事件依次为 start、若干 text_delta / tool_start / permission_request / permission_resolved / tool_end /
+        事件依次为 start、若干 thinking_delta / text_delta / tool_start / permission_request / permission_resolved / tool_end /
         project_opened / context_trimmed，
         最后是 done、stopped 或 error 之一。
         """

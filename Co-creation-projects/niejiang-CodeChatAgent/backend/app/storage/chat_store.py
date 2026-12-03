@@ -68,12 +68,13 @@ def make_title(question: str) -> str:
 
 
 def compact_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """去掉 start，合并相邻的文字片段，减小存储体积。"""
+    """去掉 start，合并相邻的文字片段和思考片段，减小存储体积。"""
     compacted: list[dict[str, Any]] = []
     for event in events:
         if event.get("type") == "start":
             continue
-        if event.get("type") == "text_delta" and compacted and compacted[-1].get("type") == "text_delta":
+        kind = event.get("type")
+        if kind in ("text_delta", "thinking_delta") and compacted and compacted[-1].get("type") == kind:
             compacted[-1] = {**compacted[-1], "text": compacted[-1]["text"] + event["text"]}
             continue
         compacted.append(event)

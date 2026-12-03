@@ -17,10 +17,12 @@ class ChatStoreTests(unittest.TestCase):
         self.store = ChatStore(self.file)
 
     def test_compact_events_and_title(self):
-        events = [{"type": "start"}, {"type": "text_delta", "text": "你"}, {"type": "text_delta", "text": "好"},
+        events = [{"type": "start"}, {"type": "thinking_delta", "text": "想"}, {"type": "thinking_delta", "text": "想"},
+                  {"type": "text_delta", "text": "你"}, {"type": "text_delta", "text": "好"},
                   {"type": "tool_start", "id": "c1"}, {"type": "text_delta", "text": "！"}, {"type": "done", "answer": "你好！"}]
-        self.assertEqual([e["type"] for e in compact_events(events)], ["text_delta", "tool_start", "text_delta", "done"])
-        self.assertEqual(compact_events(events)[0]["text"], "你好")
+        compacted = compact_events(events)
+        self.assertEqual([e["type"] for e in compacted], ["thinking_delta", "text_delta", "tool_start", "text_delta", "done"])
+        self.assertEqual([compacted[0]["text"], compacted[1]["text"]], ["想想", "你好"])
         self.assertEqual(make_title("  解释一下\n第二行"), "解释一下")
         self.assertEqual(make_title("长" * 50), "长" * 40 + "…")
 

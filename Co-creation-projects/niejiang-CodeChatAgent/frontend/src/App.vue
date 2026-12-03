@@ -17,6 +17,7 @@ type ToolCall = {
 }
 type Part =
   | { kind: 'text'; text: string; html: string }
+  | { kind: 'thinking'; text: string }
   | { kind: 'tools'; calls: ToolCall[] }
   | { kind: 'notice'; text: string }
   | { kind: 'project'; name: string; stack: string[]; path: string }
@@ -304,6 +305,11 @@ class StreamError extends Error {}
 function applyEvent(reply: AssistantMessage, event: ChatEvent, live = true) {
   const last = lastPart(reply)
   switch (event.type) {
+    case 'thinking_delta':
+      if (last?.kind === 'thinking') last.text += event.text
+      else reply.parts.push({ kind: 'thinking', text: event.text })
+      scrollToBottom()
+      break
     case 'text_delta':
       if (last?.kind === 'text') last.text += event.text
       else reply.parts.push({ kind: 'text', text: event.text, html: '' })
@@ -654,6 +660,16 @@ onBeforeUnmount(() => { window.clearInterval(ticker); window.clearTimeout(stopTi
                 <template v-for="(part, i) in message.parts" :key="i">
                   <div v-if="part.kind === 'text' && part.html" class="markdown" v-html="part.html"></div>
                   <div v-else-if="part.kind === 'text'" class="markdown plain">{{ part.text }}</div>
+                  <!-- 思考过程：正在输出时展开，之后折叠为一行，可点击查看 -->
+                  <details v-else-if="part.kind === 'thinking'" class="tools thinking"
+                           :open="message.state === 'streaming' && i === message.parts.length - 1">
+                    <summary>
+                      <span :class="['tool-icon', message.state === 'streaming' && i === message.parts.length - 1 ? 'is-running' : 'is-ok']"></span>
+                      <span class="tools-title">{{ message.state === 'streaming' && i === message.parts.length - 1 ? '思考中' : '思考过程' }}（{{ part.text.length }} 字）</span>
+                      <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" /></svg>
+                    </summary>
+                    <div class="thinking-text">{{ part.text }}</div>
+                  </details>
                   <details v-else-if="part.kind === 'tools'" class="tools">
                     <summary>
                       <span :class="['tool-icon', part.calls.some(c => c.status === 'running') ? 'is-running' : 'is-ok']"></span>

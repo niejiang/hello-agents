@@ -3,6 +3,8 @@
 export type ChatEvent =
   | { type: 'start' }
   | { type: 'text_delta'; text: string }
+  // 开启思考模式时，模型在回答或调用工具前的推理过程。
+  | { type: 'thinking_delta'; text: string }
   | { type: 'tool_start'; id: string; name: string; arguments: unknown }
   | { type: 'tool_end'; id: string; name: string; ok: boolean; summary: string; lines: number; truncated: boolean }
   | { type: 'context_trimmed'; reason: string; scope?: 'history' | 'tool_results'; count?: number }

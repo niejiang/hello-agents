@@ -311,12 +311,15 @@ class CodeChatAgent(FunctionCallAgent):
                       should_stop: Callable[[], bool], hold_suspicious: bool = False):
         """执行一次流式请求：推送文字片段，按 index 拼接工具调用；被停止时返回 None。
 
+        返回 (回答文字, 工具调用, 暂存文字, 思考内容)。思考内容来自开启思考模式后的 reasoning_content 字段。
+
         hold_suspicious 为 True 时，若输出以 [、{、< 开头则不推送，作为第三项返回，由调用方判断是否为伪工具调用。
         """
         payload = {"messages": request["messages"], "tools": request.get("tools")}
         usage["last_estimated_prompt_tokens"] = self.context.estimate(payload)
         stream = self.llm._client.chat.completions.create(**request)
         parts: list[str] = []
+        reasoning: list[str] = []
         held: list[str] = []
         holding = hold_suspicious
         calls: dict[int, dict[str, str]] = {}
@@ -331,8 +334,14 @@ class CodeChatAgent(FunctionCallAgent):
                     usage["completion_tokens"] += chunk_usage.completion_tokens or 0
                     details = getattr(chunk_usage, "prompt_tokens_details", None)
                     usage["cached_tokens"] += getattr(details, "cached_tokens", 0) or 0
+                    output_details = getattr(chunk_usage, "completion_tokens_details", None)
+                    usage["reasoning_tokens"] += getattr(output_details, "reasoning_tokens", 0) or 0
                 for choice in getattr(chunk, "choices", None) or []:
                     delta = choice.delta
+                    thought = getattr(delta, "reasoning_content", None)
+                    if thought:
+                        reasoning.append(thought)
+                        yield {"type": "thinking_delta", "text": thought}
                     if delta.content:
                         parts.append(delta.content)
                         if holding:
@@ -369,7 +378,7 @@ class CodeChatAgent(FunctionCallAgent):
             call = calls[index]
             call["id"] = call["id"] or f"call_{index}"
             ordered.append(call)
-        return "".join(parts), ordered, "".join(held)
+        return "".join(parts), ordered, "".join(held), "".join(reasoning)
 
     def run_stream(self, question: str, *, max_tool_iterations: int = 3, max_tokens: int | None = None,
                    extra_body: dict[str, Any] | None = None,
@@ -383,7 +392,7 @@ class CodeChatAgent(FunctionCallAgent):
         messages = self._build_messages(question)
         tools = self._build_tool_schemas()
         usage = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
-                 "last_prompt_tokens": 0, "last_estimated_prompt_tokens": 0}
+                 "reasoning_tokens": 0, "last_prompt_tokens": 0, "last_estimated_prompt_tokens": 0}
         trace: list[str] = []
         records: list[ToolRecord] = []
         cleared_total = 0
@@ -428,7 +437,7 @@ class CodeChatAgent(FunctionCallAgent):
             if result is None:
                 yield {"type": "stopped"}
                 return
-            content, calls, held = result
+            content, calls, held, reasoning = result
             if force_answer and iteration:
                 limited = True
                 if held and looks_like_tool_call(held):
@@ -445,7 +454,7 @@ class CodeChatAgent(FunctionCallAgent):
                 answer = content
                 break
 
-            messages.append({
+            assistant: dict[str, Any] = {
                 "role": "assistant",
                 "content": content or None,
                 "tool_calls": [
@@ -453,7 +462,12 @@ class CodeChatAgent(FunctionCallAgent):
                      "function": {"name": call["name"], "arguments": call["arguments"]}}
                     for call in calls
                 ],
-            })
+            }
+            # 思考模式：同一问题内把思考内容随工具调用一起回传，模型才记得为什么调用、下一步打算做什么。
+            # 问题结束后只把问答写入历史（Turn），思考内容随之丢弃。
+            if reasoning:
+                assistant["reasoning_content"] = reasoning
+            messages.append(assistant)
             for call in calls:
                 if should_stop():
                     yield {"type": "stopped"}
