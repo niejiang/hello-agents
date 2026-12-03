@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import re
+import socket
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -45,8 +47,22 @@ MAX_STREAM_RETRIES = 1
 RETRY_DELAY_SECONDS = 2.0
 # 流式读取中途断开时 httpx 的错误不会被 openai 包装，需一并识别。
 RETRYABLE_ERRORS = (openai.APIConnectionError, openai.InternalServerError, httpx.TransportError)
+# 单次模型请求（从发出到流结束）的最长时间。LLM_TIMEOUT 只限制两次收到数据的间隔，
+# 服务端或代理持续发送保活数据时永远不会触发，因此另设总时长；超时按连接中断处理（重试一次）。
+STREAM_DEADLINE_SECONDS = 600.0
+# 后台检查“已超时 / 用户已停止”的间隔；读取阻塞时，主循环要等下一块数据才能检查停止。
+STREAM_WATCH_INTERVAL = 0.5
+# 单次请求的输出上限（max_tokens）未配置时的默认值。各服务含义不同：qwen 只限制正文，
+# DeepSeek 思考和正文共用此上限，思考过长会把额度用完、什么都没输出（见配置 LLM_MAX_OUTPUT_TOKENS）。
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
 # 剩余工具轮数不超过该值时，在工具结果后提醒模型收尾。
 WRAP_UP_ROUNDS = 3
+# 每累计这么多次工具调用，在工具结果后附一次进度提醒：已调用次数、搜过什么、哪些没有匹配（第 2 层）。
+PROGRESS_EVERY = 10
+# 进度提醒中最多列出的搜索条数（最近的优先）。
+PROGRESS_MAX_SEARCHES = 24
+# 只读查询工具：完全相同的调用结果不变，重复时不再执行（第 2 层）。
+QUERY_TOOLS = {"search_code", "find_files", "list_files", "read_file"}
 # 轮数用完、强制作答前追加的说明；只用于本次请求，不写入历史。
 FORCED_ANSWER_NOTE = (
     "[系统提示：本轮工具调用次数已用完，不能再调用任何工具。请根据目前已获取的信息直接给出尽可能完整的回答，"
@@ -125,6 +141,20 @@ def is_context_overflow(exc: Exception) -> bool:
     return any(key in text for key in ("context", "too long", "input length", "长度"))
 
 
+def abort_stream(stream: Any) -> None:
+    """从另一个线程中断正在阻塞读取的流式响应：关闭底层 socket 的读写，使读取立即出错返回。"""
+    response = getattr(stream, "response", None)
+    try:
+        sock = response.extensions["network_stream"].get_extra_info("socket")
+        sock.shutdown(socket.SHUT_RDWR)
+    except Exception:  # noqa: BLE001 - 尽力而为，失败时仍尝试关闭响应
+        pass
+    try:
+        response.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def describe_call(name: str, arguments: dict[str, Any], default_project: str | None = None) -> str:
     """把一次工具调用写成一句简短说明（带项目简称），用于历史中的工具摘要和 M2 判断重复调用。"""
     if name == "open_project":
@@ -151,7 +181,9 @@ def describe_call(name: str, arguments: dict[str, Any], default_project: str | N
 def summarize_result(output: str) -> dict[str, Any]:
     """生成推送给界面的工具结果摘要，不包含完整内容。"""
     lines = output.splitlines()
-    first = lines[0] if lines else ""
+    # 文件工具的第一行是“项目：简称”，摘要取其后一行（如“未找到匹配内容”或第一条结果）。
+    meaningful = lines[1:] if len(lines) > 1 and lines[0].startswith("项目：") else lines
+    first = meaningful[0] if meaningful else ""
     return {
         "ok": not output.startswith(TOOL_ERROR_PREFIX),
         "summary": first[:160],
@@ -167,6 +199,7 @@ class ToolRecord:
 
     index: int
     label: str
+    number: int = 0
     cleared: bool = False
 
 
@@ -176,17 +209,88 @@ def clear_tool_result(messages: list[dict[str, Any]], record: ToolRecord, note: 
     record.cleared = True
 
 
-def dedupe_tool_results(messages: list[dict[str, Any]], records: list[ToolRecord]) -> int:
-    """M2：相同调用（如同一文件的同一行范围）重复执行时，只保留最新一次的结果。"""
-    latest: dict[str, int] = {}
-    for position, record in enumerate(records):
-        latest[record.label] = position
-    cleared = 0
-    for position, record in enumerate(records):
-        if not record.cleared and latest[record.label] != position:
-            clear_tool_result(messages, record, f"后文重新执行了相同调用（{record.label}），以后者为准")
-            cleared += 1
-    return cleared
+def call_key(name: str, arguments: dict[str, Any], default_project: str | None = None) -> str:
+    """判断两次调用是否完全相同的依据：与 describe_call 相同，但不区分大小写的搜索词统一为小写
+    （如 alipay、aliPay、AliPay 的结果完全一样）。"""
+    if name == "search_code" and not arguments.get("case_sensitive"):
+        arguments = {**arguments, "query": str(arguments.get("query", "")).lower()}
+    return describe_call(name, arguments, default_project)
+
+
+def search_identity(arguments: dict[str, Any]) -> tuple[str, bool]:
+    """搜什么：搜索词（不区分大小写时转小写）和是否为正则；范围、输出格式不影响有没有匹配。"""
+    query = str(arguments.get("query", ""))
+    return (query if arguments.get("case_sensitive") else query.lower(), bool(arguments.get("regex")))
+
+
+def search_scope(arguments: dict[str, Any], default_project: str | None) -> tuple[str, str, str]:
+    """在哪搜：(项目, 目录, 文件模式)。未指定项目且打开了多个项目时为全部项目（*）。"""
+    project = arguments.get("project") or default_project or "*"
+    path = str(arguments.get("path") or ".").strip().strip("/") or "."
+    return project, path, str(arguments.get("glob") or "")
+
+
+def scope_covers(big: tuple[str, str, str], small: tuple[str, str, str]) -> bool:
+    """big 的搜索范围是否包含 small：项目相同（或全部项目）、目录相同或为上级、文件模式相同或不限。"""
+    (big_project, big_path, big_glob), (small_project, small_path, small_glob) = big, small
+    return (big_project in ("*", small_project)
+            and (big_path == "." or small_path == big_path or small_path.startswith(big_path + "/"))
+            and big_glob in ("", small_glob))
+
+
+def is_complete_miss(output: str) -> bool:
+    """搜索完整扫描后没有任何匹配（达到扫描上限时结果不完整，不算）。"""
+    return "未找到匹配内容" in output and "扫描上限" not in output
+
+
+def covered_miss_note(record: ToolRecord) -> str:
+    return (f"[未执行：本轮第 {record.number} 次调用（{record.label}）已在包含此范围的更大范围内完整搜索过同一内容，"
+            "没有任何匹配；缩小范围不会有新结果。请换用不同的关键词；如果已有结果足以说明问题，请直接作答。]")
+
+
+def search_hits(output: str) -> int | None:
+    """从搜索结果估计匹配处数：完整扫描无匹配为 0；结果被截断或为统计模式时取“共 N 处匹配”；否则数结果行。"""
+    if is_complete_miss(output):
+        return 0
+    total = re.search(r"共 (\d+) 处匹配", output)
+    if total:
+        return int(total.group(1))
+    lines = output.splitlines()
+    hits = sum(1 for line in lines if re.match(r"^\S.*?:\d+: ", line))
+    if hits:
+        return hits
+    files = [int(m.group(1)) for line in lines if (m := re.search(r"（(\d+)）$", line))]
+    return sum(files) if files else None
+
+
+def search_brief(arguments: dict[str, Any]) -> str:
+    """进度提醒里的一条搜索：“词”加上非默认的范围。"""
+    scope = [str(arguments[key]) for key in ("path", "glob") if arguments.get(key) not in (None, "", ".")]
+    regex = "，正则" if arguments.get("regex") else ""
+    return f"“{arguments.get('query', '')}”" + (f"（{'，'.join(scope)}{regex}）" if scope or regex else "")
+
+
+def progress_note(calls: int, searches: list[tuple[str, int | None]], reads: int) -> str:
+    """进度提醒：只陈述事实，由模型决定继续还是作答（循环提供信息，不替模型做决定）。"""
+    recent = searches[-PROGRESS_MAX_SEARCHES:]
+    misses = [brief for brief, hits in recent if hits == 0]
+    found = [f"{brief} {hits} 处" if hits is not None else brief for brief, hits in recent if hits != 0]
+    lines = [f"[进度提醒：本轮已调用 {calls} 次工具，其中搜索 {len(searches)} 次、读取文件 {reads} 次。"]
+    if len(searches) > len(recent):
+        lines.append(f"以下为最近 {len(recent)} 次搜索。")
+    if misses:
+        lines.append("没有任何匹配：" + "、".join(misses) + "。")
+    if found:
+        lines.append("有匹配：" + "、".join(found) + "。")
+    lines.append("请先判断现有结果是否已经足以回答——包括“项目中没有相关实现”这样的否定结论（同义词和配置都查过即可）。"
+                 "足够就直接作答，并说明查过哪些；不够的话，先想清楚还缺哪一条关键证据，再有针对性地查。]")
+    return "\n".join(lines)
+
+
+def duplicate_note(record: ToolRecord) -> str:
+    """重复调用不再执行：项目文件只读，结果不会变化。告诉模型它已经做过，而不是悄悄再执行一次。"""
+    return (f"[重复调用，未重新执行：与本轮第 {record.number} 次调用（{record.label}）相同，结果没有变化，"
+            "见那次调用的返回。请换用不同的关键词、范围或文件；如果已有结果足以回答，请直接作答。]")
 
 
 def clear_old_tool_results(messages: list[dict[str, Any]], records: list[ToolRecord],
@@ -206,7 +310,7 @@ class CodeChatAgent(FunctionCallAgent):
 
     def __init__(self, *args: Any, context_budget: ContextBudget, projects: ProjectSet,
                  permissions: PermissionBroker | None = None, extra_body: dict[str, Any] | None = None,
-                 **kwargs: Any) -> None:
+                 max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.context = context_budget
         self.projects = projects
@@ -214,6 +318,8 @@ class CodeChatAgent(FunctionCallAgent):
         self.permissions = permissions
         # 模型服务的专有参数（如关闭思考模式），来自配置 LLM_EXTRA_BODY。
         self.extra_body = dict(extra_body or {})
+        # 单次请求的输出上限，来自配置 LLM_MAX_OUTPUT_TOKENS。
+        self.max_output_tokens = max_output_tokens
         self.turns: list[Turn] = []
 
     def _build_tool_schemas(self) -> list[dict[str, Any]]:
@@ -324,6 +430,20 @@ class CodeChatAgent(FunctionCallAgent):
         holding = hold_suspicious
         calls: dict[int, dict[str, str]] = {}
         prompt_tokens = 0
+        finished, expired = threading.Event(), threading.Event()
+        deadline = time.monotonic() + STREAM_DEADLINE_SECONDS
+
+        def watch() -> None:
+            # 读取阻塞时主循环无法检查，由后台线程在超时或用户停止时中断连接。
+            while not finished.wait(STREAM_WATCH_INTERVAL):
+                stopped = should_stop()
+                if stopped or time.monotonic() > deadline:
+                    if not stopped:
+                        expired.set()
+                    abort_stream(stream)
+                    return
+
+        threading.Thread(target=watch, name="stream-watchdog", daemon=True).start()
         try:
             for chunk in stream:
                 if should_stop():
@@ -337,6 +457,10 @@ class CodeChatAgent(FunctionCallAgent):
                     output_details = getattr(chunk_usage, "completion_tokens_details", None)
                     usage["reasoning_tokens"] += getattr(output_details, "reasoning_tokens", 0) or 0
                 for choice in getattr(chunk, "choices", None) or []:
+                    if getattr(choice, "finish_reason", None) == "length":
+                        usage["length_stops"] += 1
+                        logger.warning("模型输出达到 max_tokens 被截断（已输出思考 %d 字、正文 %d 字）",
+                                       sum(map(len, reasoning)), sum(map(len, parts)))
                     delta = choice.delta
                     thought = getattr(delta, "reasoning_content", None)
                     if thought:
@@ -364,10 +488,19 @@ class CodeChatAgent(FunctionCallAgent):
                                 entry["name"] = function.name
                             if function.arguments:
                                 entry["arguments"] += function.arguments
+        except Exception as exc:
+            if should_stop():
+                return None
+            if expired.is_set():
+                raise httpx.ReadTimeout(f"模型响应超过 {STREAM_DEADLINE_SECONDS:.0f} 秒") from exc
+            raise
         finally:
+            finished.set()
             close = getattr(stream, "close", None)
             if callable(close):
                 close()
+        if expired.is_set():
+            raise httpx.ReadTimeout(f"模型响应超过 {STREAM_DEADLINE_SECONDS:.0f} 秒")
         usage["requests"] += 1
         if prompt_tokens:
             usage["prompt_tokens"] += prompt_tokens
@@ -388,13 +521,27 @@ class CodeChatAgent(FunctionCallAgent):
         should_stop = should_stop or (lambda: False)
         # 未单独指定时使用配置中的模型专有参数。
         extra_body = self.extra_body if extra_body is None else extra_body
+        max_tokens = max_tokens or self.max_output_tokens
         self.projects.begin_turn(question)
         messages = self._build_messages(question)
         tools = self._build_tool_schemas()
         usage = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
-                 "reasoning_tokens": 0, "last_prompt_tokens": 0, "last_estimated_prompt_tokens": 0}
+                 "reasoning_tokens": 0, "last_prompt_tokens": 0, "last_estimated_prompt_tokens": 0,
+                 # 因输出长度达到 max_tokens 而被截断的请求数（思考也计入输出长度）。
+                 "length_stops": 0}
         trace: list[str] = []
         records: list[ToolRecord] = []
+        # 本轮已执行的调用（按 call_key），用于识别重复调用。
+        seen: dict[str, ToolRecord] = {}
+        # 进度提醒用：本轮执行过的搜索 (简述, 匹配处数) 和读取文件次数。
+        searches: list[tuple[str, int | None]] = []
+        reads = 0
+        next_progress = PROGRESS_EVERY
+        # 本轮完整扫描后没有匹配的搜索：(搜索内容, 范围, 记录)。
+        misses: list[tuple[tuple[str, bool], tuple[str, str, str], ToolRecord]] = []
+        call_number = 0
+        duplicates = 0
+        progress_notes = 0
         cleared_total = 0
         answer = ""
         limited = False
@@ -416,6 +563,8 @@ class CodeChatAgent(FunctionCallAgent):
             if self.context.estimate({"messages": messages, "tools": tools}) > self.context.hard_limit:
                 messages = self._shrink(messages)
                 records = []
+                seen.clear()
+                misses.clear()
                 self.turns.clear()
                 yield {"type": "context_trimmed", "scope": "history", "reason": "输入接近模型上限，已移除历史并缩短工具结果"}
             # 轮数用完：明确告诉模型不能再调用工具，避免它把工具调用写成文字。
@@ -429,6 +578,8 @@ class CodeChatAgent(FunctionCallAgent):
                 logger.warning("输入超长，裁剪后重试：%s", exc)
                 messages = self._shrink(messages)
                 records = []
+                seen.clear()
+                misses.clear()
                 self.turns.clear()
                 yield {"type": "context_trimmed", "scope": "history", "reason": "超出模型输入上限，已移除历史并缩短工具结果后重试"}
                 sent = messages + [{"role": "user", "content": FORCED_ANSWER_NOTE}] if force_answer and iteration else messages
@@ -472,28 +623,60 @@ class CodeChatAgent(FunctionCallAgent):
                 if should_stop():
                     yield {"type": "stopped"}
                     return
+                call_number += 1
                 arguments = self._parse_function_call_arguments(call["arguments"])
-                shown = call["arguments"] if INVALID_ARGUMENTS in arguments else arguments
+                valid = INVALID_ARGUMENTS not in arguments
+                shown = arguments if valid else call["arguments"]
                 yield {"type": "tool_start", "id": call["id"], "name": call["name"], "arguments": shown}
+                # 只对只读查询判断重复；open_project 会改变状态（打开项目、请求确认），照常执行。
+                key = (call_key(call["name"], arguments, self.projects.single_alias())
+                       if valid and call["name"] in QUERY_TOOLS else None)
+                earlier = seen.get(key) if key else None
+                # 大范围已完整搜索且没有匹配时，同一内容在其子范围内必然也没有（不依赖结果是否仍在上下文中）。
+                covering = None
+                if valid and call["name"] == "search_code" and (earlier is None or earlier.cleared):
+                    identity = search_identity(arguments)
+                    scope = search_scope(arguments, self.projects.single_alias())
+                    covering = next((record for found, area, record in misses
+                                     if found == identity and scope_covers(area, scope)), None)
+                duplicate = (earlier is not None and not earlier.cleared) or covering is not None
                 denied = None
-                if call["name"] == "open_project" and INVALID_ARGUMENTS not in arguments:
-                    denied = yield from self._confirm_open(call["id"], str(arguments.get("path", "")), should_stop)
-                output = denied or self._execute_tool_call(call["name"], arguments)
-                logger.info("工具 %s %s → %d 字符", call["name"], shown, len(output))
+                if duplicate:
+                    # 结果仍在上下文中：不重复执行。若已被 M2 清理，则重新执行以取回内容。
+                    output = covered_miss_note(covering) if covering is not None else duplicate_note(earlier)
+                    duplicates += 1
+                else:
+                    if call["name"] == "open_project" and valid:
+                        denied = yield from self._confirm_open(call["id"], str(arguments.get("path", "")), should_stop)
+                    output = denied or self._execute_tool_call(call["name"], arguments)
+                logger.info("工具 %s %s → %d 字符%s", call["name"], shown, len(output), "（重复，未执行）" if duplicate else "")
                 yield {"type": "tool_end", "id": call["id"], "name": call["name"], **summarize_result(output)}
                 for profile in self.projects.drain_opened():
                     yield {"type": "project_opened", **profile.to_dict()}
                 messages.append({"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": output})
-                if INVALID_ARGUMENTS not in arguments:
+                if valid and not duplicate:
                     label = describe_call(call["name"], arguments, self.projects.single_alias())
                     trace.append(label)
-                    records.append(ToolRecord(len(messages) - 1, label))
-            cleared_total += dedupe_tool_results(messages, records)
+                    record = ToolRecord(len(messages) - 1, label, call_number)
+                    records.append(record)
+                    seen[key] = record
+                    if call["name"] == "search_code":
+                        searches.append((search_brief(arguments), search_hits(output)))
+                    elif call["name"] == "read_file":
+                        reads += 1
+                    if call["name"] == "search_code" and is_complete_miss(output):
+                        misses.append((search_identity(arguments),
+                                       search_scope(arguments, self.projects.single_alias()), record))
             # 剩余轮数不多时提醒模型收尾，让它主动总结，而不是在强制作答时才停下。
             remaining = max_tool_iterations - iteration - 1
             if 0 < remaining <= WRAP_UP_ROUNDS and messages[-1]["role"] == "tool":
                 messages[-1]["content"] += (f"\n\n[系统提示：本轮工具调用还剩 {remaining} 次，请尽快收尾："
                                             "只查看最关键的内容，然后给出回答。]")
+            # 进度提醒追加在本轮最后一条工具结果末尾：只改最新的消息，之前的缓存前缀不受影响。
+            elif call_number >= next_progress and remaining > 0 and messages[-1]["role"] == "tool":
+                messages[-1]["content"] += "\n\n" + progress_note(call_number, searches, reads)
+                progress_notes += 1
+                next_progress = (call_number // PROGRESS_EVERY + 1) * PROGRESS_EVERY
 
         trimmed = 0
         if answer.strip():
@@ -512,6 +695,8 @@ class CodeChatAgent(FunctionCallAgent):
             "history_tokens": self._history_tokens(),
             "trimmed_turns": trimmed,
             "cleared_tool_results": cleared_total,
+            "duplicate_calls": duplicates,
+            "progress_notes": progress_notes,
             "tokens_per_char": round(self.context.tokens_per_char, 4),
         }
         logger.info("本轮用量 %s，上下文 %s", usage, context)
@@ -625,6 +810,7 @@ def create_chat_agent(projects: ProjectSet | None = None, permissions: Permissio
     if budget > max_input:
         raise ValueError("LLM_CONTEXT_BUDGET 不能大于 LLM_MAX_INPUT_TOKENS。")
     extra_body = read_extra_body()
+    max_output = read_positive_int("LLM_MAX_OUTPUT_TOKENS") if os.getenv("LLM_MAX_OUTPUT_TOKENS") else DEFAULT_MAX_OUTPUT_TOKENS
 
     llm = HelloAgentsLLM(
         model=os.environ["LLM_MODEL_ID"],
@@ -643,4 +829,5 @@ def create_chat_agent(projects: ProjectSet | None = None, permissions: Permissio
         projects=projects,
         permissions=permissions,
         extra_body=extra_body,
+        max_output_tokens=max_output,
     )

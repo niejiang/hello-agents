@@ -42,6 +42,27 @@ const SESSION_KEY = 'codechat.session'
 const remember = (id: string) => { try { id ? localStorage.setItem(SESSION_KEY, id) : localStorage.removeItem(SESSION_KEY) } catch { /* 忽略 */ } }
 const remembered = () => { try { return localStorage.getItem(SESSION_KEY) ?? '' } catch { return '' } }
 
+// 主题：跟随系统 / 浅色 / 深色，保存在浏览器本地；index.html 在页面渲染前已按同一规则设置一次，避免闪白。
+type ThemeChoice = 'system' | 'light' | 'dark'
+const THEME_KEY = 'codechat.theme'
+const THEME_ORDER: ThemeChoice[] = ['system', 'light', 'dark']
+const THEME_LABEL: Record<ThemeChoice, string> = { system: '跟随系统', light: '浅色', dark: '深色' }
+const THEME_ICON: Record<ThemeChoice, string> = { system: '◐', light: '☀', dark: '☾' }
+const systemDark = window.matchMedia('(prefers-color-scheme: dark)')
+const storedTheme = (() => { try { return localStorage.getItem(THEME_KEY) } catch { return null } })()
+const theme = ref<ThemeChoice>(THEME_ORDER.includes(storedTheme as ThemeChoice) ? storedTheme as ThemeChoice : 'system')
+function applyTheme() {
+  const dark = theme.value === 'dark' || (theme.value === 'system' && systemDark.matches)
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+}
+function cycleTheme() {
+  theme.value = THEME_ORDER[(THEME_ORDER.indexOf(theme.value) + 1) % THEME_ORDER.length]
+  try { theme.value === 'system' ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, theme.value) } catch { /* 忽略 */ }
+  applyTheme()
+}
+systemDark.addEventListener('change', applyTheme)
+applyTheme()
+
 // 会话在发送第一条消息时创建；项目在对话中按需打开。
 const session = ref('')
 const sessionProjects = ref<SessionProject[]>([])
@@ -291,8 +312,11 @@ function findCall(reply: AssistantMessage, id: string) {
   }
 }
 
-function formatMeta(event: Extract<ChatEvent, { type: 'done' }>) {
+function formatMeta(reply: AssistantMessage, event: Extract<ChatEvent, { type: 'done' }>) {
   const items = []
+  // 工具卡片会被思考或文字分成多段，每张只计自己那段；这里给出整个回答的总调用次数。
+  const tools = reply.parts.reduce((sum, part) => sum + (part.kind === 'tools' ? part.calls.length : 0), 0)
+  if (tools) items.push(`工具 ${tools} 次`)
   if (event.usage.last_prompt_tokens) items.push(`输入 ${event.usage.last_prompt_tokens.toLocaleString()} token`)
   items.push(`上下文 ${event.context.budget_percent}%`, `${event.usage.requests} 次请求`)
   if (event.context.trimmed_turns) items.push(`已移除 ${event.context.trimmed_turns} 轮早期对话`)
@@ -351,7 +375,7 @@ function applyEvent(reply: AssistantMessage, event: ChatEvent, live = true) {
       break
     }
     case 'done':
-      reply.state = 'done'; reply.answer = event.answer; reply.meta = formatMeta(event); reply.limited = event.limited
+      reply.state = 'done'; reply.answer = event.answer; reply.meta = formatMeta(reply, event); reply.limited = event.limited
       break
     case 'stopped':
       reply.state = 'stopped'
@@ -634,6 +658,8 @@ onBeforeUnmount(() => { window.clearInterval(ticker); window.clearTimeout(stopTi
           <span v-for="item in sessionProjects.slice(0, 3)" :key="item.path" :class="['chip', hue(item.alias)]" :title="item.path">{{ item.alias }}</span>
           <span v-if="sessionProjects.length > 3" class="chip more">+{{ sessionProjects.length - 3 }}</span>
         </div>
+        <button class="icon-button theme-toggle" :title="`主题：${THEME_LABEL[theme]}（点击切换）`"
+                :aria-label="`切换主题，当前为${THEME_LABEL[theme]}`" @click="cycleTheme">{{ THEME_ICON[theme] }}</button>
         <span :class="['status', { ready: !busy, busy }]"><i></i>{{ status }}</span>
       </header>
 

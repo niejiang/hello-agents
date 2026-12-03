@@ -100,7 +100,8 @@ def run_case(session: Any, question: str) -> dict[str, Any]:
             elif kind in ("context_trimmed", "retrying"):
                 record["notes"].append(f"{kind}: {event.get('reason') or event.get('count')}")
             elif kind == "done":
-                record.update(answer=event["answer"], usage=event["usage"], limited=event.get("limited"))
+                record.update(answer=event["answer"], usage=event["usage"], limited=event.get("limited"),
+                              context=event.get("context"))
             elif kind in ("error", "stopped"):
                 record["error"] = event.get("message", kind)
     except Exception as exc:  # 评测不因单题失败中断
@@ -146,6 +147,7 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
         "seconds": round(sum(r["seconds"] for r in records), 1),
         "tools": sum(len(r["tools"]) for r in records),
         "requests": sum((r.get("usage") or {}).get("requests", 0) for r in records),
+        "duplicate_calls": sum((r.get("context") or {}).get("duplicate_calls", 0) for r in records),
         "reasoning_tokens": sum((r.get("usage") or {}).get("reasoning_tokens", 0) for r in records),
     }
     return {"cases": cases, "total": total}
@@ -172,7 +174,7 @@ def print_report(summary: dict[str, Any], baseline: dict[str, Any] | None, curre
         print(f"{label:<18}{c['score']:>7.1f}{span:>12}{(b['score'] if b else ''):>7}{delta:>7}"
               f"{c['tools']:>6}{c.get('requests', 0):>6}{c['prompt_tokens']:>11}{hit:>6}{cost:>8}{c['seconds']:>7}")
     t = summary["total"]
-    line = (f"\n平均得分 {t['score']}  工具调用共 {t['tools']} 次  请求 {t.get('requests', 0)} 次  思考 {t.get('reasoning_tokens', 0)} Token  "
+    line = (f"\n平均得分 {t['score']}  工具调用共 {t['tools']} 次  请求 {t.get('requests', 0)} 次  重复调用 {t.get('duplicate_calls', 0)} 次  思考 {t.get('reasoning_tokens', 0)} Token  "
             f"费用约 {t['cost']} {currency}  耗时 {t['seconds']} 秒")
     if baseline:
         bt = baseline["summary"]["total"]
@@ -280,6 +282,11 @@ def main() -> None:
 
     baseline = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
     print(f"\n模型 {meta['model']}  参数 {meta.get('extra_body', '')}  agent {meta['agent']}  快照 {meta['snapshot']}  判分 {judge_model or '仅代码判分'}")
+    if judge_model and judge_model == meta["model"]:
+        print("注意：判分模型与被测模型相同，判分可能偏向它自己的表述方式；对比不同模型时以代码检查项为主。")
+    if baseline and baseline["meta"].get("model") != meta["model"]:
+        print(f"注意：基线模型为 {baseline['meta'].get('model')}，与本次（{meta['model']}）不同，分数差异包含模型差异；"
+              f"费用币种也可能不同。")
     print_report(summary, baseline, (price or {}).get("currency", ""))
     print_failures(records)
     print(f"\n结果已保存：{out}")

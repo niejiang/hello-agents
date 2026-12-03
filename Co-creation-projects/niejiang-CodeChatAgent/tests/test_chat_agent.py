@@ -1,18 +1,19 @@
 """用模拟的流式模型客户端验证工具调用循环、事件和上下文预算，不访问真实模型服务。"""
 
 import json
+import time
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, PropertyMock
 
 import httpx
 import openai
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from app.agents.chat_agent import ContextBudget, create_chat_agent
+from app.agents.chat_agent import ContextBudget, clear_tool_result, create_chat_agent
 from app.projects.authorized import AuthorizedProjects
 from app.projects.project_set import ProjectSet
 
@@ -350,17 +351,114 @@ class ChatAgentTests(unittest.TestCase):
         self.assertEqual(events[0]["type"], "context_trimmed")
         self.assertEqual(len(completions.requests), 1)
 
-    def test_repeated_call_keeps_only_latest_result(self):
-        """M2：同一文件的同一行范围被重复读取时，只保留最新一次内容。"""
+    def test_repeated_call_is_not_executed_again(self):
+        """第 2 层：完全相同的调用不再执行，告诉模型它在第几次已做过；第一次的结果原样保留。"""
         read = json.dumps({"path": "app.py", "start": 1, "end": 2})
         completions = self.use(tool_round(("c1", "read_file", read)), tool_round(("c2", "read_file", read)),
                                [chunk("回答")])
         done = self.events()[-1]
         first, second = self.tool_messages(completions.requests[2])
-        self.assertTrue(first["content"].startswith(f"[已清理：后文重新执行了相同调用（在 {self.alias} 中读取了 app.py:1-2）"))
+        self.assertIn("1: x = foo(a, b)", first["content"])
+        self.assertTrue(second["content"].startswith(f"[重复调用，未重新执行：与本轮第 1 次调用（在 {self.alias} 中读取了 app.py:1-2）相同"))
+        self.assertEqual(second["tool_call_id"], "c2")
+        self.assertEqual(done["context"]["duplicate_calls"], 1)
+
+    def test_case_insensitive_search_variants_count_as_duplicates(self):
+        """不区分大小写时 alipay 与 AliPay 结果相同，算重复；区分大小写或范围不同则不算。"""
+        search = lambda q, **kw: json.dumps({"query": q, **kw})  # noqa: E731
+        completions = self.use(
+            tool_round(("c1", "search_code", search("foo")), ("c2", "search_code", search("FOO")),
+                       ("c3", "search_code", search("FOO", case_sensitive=True)),
+                       ("c4", "search_code", search("foo", glob="*.py"))),
+            [chunk("回答")],
+        )
+        done = self.events()[-1]
+        results = [m["content"] for m in self.tool_messages(completions.requests[1])]
+        self.assertEqual([r.startswith("[重复调用") for r in results], [False, True, False, False])
+        self.assertEqual(done["context"]["duplicate_calls"], 1)
+
+    def test_output_limit_comes_from_config_and_length_stops_are_counted(self):
+        """未指定 max_tokens 时使用 LLM_MAX_OUTPUT_TOKENS；finish_reason 为 length 的请求计入 length_stops。"""
+        with patch.dict("os.environ", {**ENV, "LLM_MAX_OUTPUT_TOKENS": "32768"}):
+            agent = create_chat_agent(self.projects)
+        truncated = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=None,
+                                                                                  reasoning_content="想"),
+                                                              finish_reason="length")], usage=None)
+        completions = FakeCompletions([[truncated]])
+        agent.llm._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+        done = list(agent.run_stream("问题", extra_body={}))[-1]
+        self.assertEqual(completions.requests[0]["max_tokens"], 32768)
+        self.assertEqual(done["usage"]["length_stops"], 1)
+        self.assertEqual(done["answer"], "")
+
+    def test_stream_exceeding_deadline_is_aborted_and_retried(self):
+        """流式响应超过总时长（例如服务端持续发送保活数据）时中断并重试一次，已有内容不混入。"""
+        class SlowChunks(list):
+            def __iter__(self):
+                for item in list.__iter__(self):
+                    time.sleep(0.15)
+                    yield item
+        slow = SlowChunks([chunk("旧")] * 10)
+        completions = self.use(slow, [chunk("新回答")])
+        with patch("app.agents.chat_agent.STREAM_DEADLINE_SECONDS", 0.2), \
+                patch("app.agents.chat_agent.STREAM_WATCH_INTERVAL", 0.05), \
+                patch("app.agents.chat_agent.RETRY_DELAY_SECONDS", 0):
+            events = self.events()
+        self.assertIn("retrying", [e["type"] for e in events])
+        self.assertEqual(events[-1]["answer"], "新回答")
+        self.assertEqual(len(completions.requests), 2)
+
+    def test_progress_note_every_ten_calls_lists_searches(self):
+        """累计 10 次工具调用后，在该轮最后一条工具结果末尾附进度提醒，列出无匹配和有匹配的搜索；之前的消息不改动。"""
+        search = lambda q: ("search_code", json.dumps({"query": q}))  # noqa: E731
+        first = [(f"a{i}", *search(f"nothing{i}")) for i in range(6)]
+        second = [(f"b{i}", *search("foo" if i == 0 else f"none{i}")) for i in range(5)]
+        completions = self.use(tool_round(*first), tool_round(*second), [chunk("回答")])
+        done = self.events(iterations=30)[-1]
+        round_two = [m["content"] for m in self.tool_messages(completions.requests[1])]
+        round_three = [m["content"] for m in self.tool_messages(completions.requests[2])]
+        self.assertFalse(any("进度提醒" in c for c in round_two))
+        self.assertEqual(round_three[:6], round_two)
+        self.assertEqual(["进度提醒" in c for c in round_three], [False] * 10 + [True])
+        note = round_three[-1]
+        self.assertIn("本轮已调用 11 次工具，其中搜索 11 次", note)
+        self.assertIn("没有任何匹配：“nothing0”", note)
+        self.assertRegex(note, r"有匹配：“foo” \d+ 处")
+        self.assertEqual(done["context"]["progress_notes"], 1)
+
+    def test_narrower_search_after_complete_miss_is_skipped(self):
+        """全项目搜索确认没有匹配后，同一内容在子目录或某类文件中再搜不执行；有匹配时缩小范围照常执行。"""
+        search = lambda q, **kw: json.dumps({"query": q, **kw})  # noqa: E731
+        completions = self.use(
+            tool_round(("c1", "search_code", search("alipay")), ("c2", "search_code", search("foo"))),
+            tool_round(("c3", "search_code", search("AliPay", glob="*.yml")), ("c4", "search_code", search("alipay", path="src")),
+                       ("c5", "search_code", search("foo", glob="*.py")), ("c6", "search_code", search("alipay", regex=True))),
+            [chunk("回答")],
+        )
+        done = self.events()[-1]
+        results = [m["content"] for m in self.tool_messages(completions.requests[2])]
+        self.assertIn("未找到匹配内容", results[0])
+        self.assertEqual([r.startswith("[未执行") for r in results[2:]], [True, True, False, False])
+        self.assertIn("本轮第 1 次调用", results[2])
+        self.assertEqual(done["context"]["duplicate_calls"], 2)
+
+    def test_repeated_call_runs_again_after_result_was_cleared(self):
+        """M2 已把第一次的结果清理掉时，重复调用要重新执行，取回内容。"""
+        read = json.dumps({"path": "app.py", "start": 1, "end": 2})
+        completions = self.use(tool_round(("c1", "read_file", read)), tool_round(("c2", "read_file", read)),
+                               [chunk("回答")])
+        def clear_all(messages, records, keep=0):
+            # 只清理第一次读取的结果，模拟 M2 清理较早的工具结果。
+            cleared = [r for r in records if r.number == 1 and not r.cleared]
+            for record in cleared:
+                clear_tool_result(messages, record, "测试清理")
+            return len(cleared)
+
+        with patch("app.agents.chat_agent.clear_old_tool_results", clear_all), \
+                patch.object(ContextBudget, "tool_clear_limit", new_callable=PropertyMock, return_value=0):
+            self.events()
+        second = self.tool_messages(completions.requests[2])[1]
         self.assertIn("1: x = foo(a, b)", second["content"])
-        self.assertEqual(first["tool_call_id"], "c1")
-        self.assertEqual(done["context"]["cleared_tool_results"], 1)
 
     def test_old_tool_results_cleared_over_60_percent_of_budget(self):
         """M2：本轮占用超过预算 60% 时清理较早的工具结果，保留最近 3 条原文和全部工具调用。"""

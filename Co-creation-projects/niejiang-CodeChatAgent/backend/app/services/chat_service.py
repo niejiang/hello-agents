@@ -18,7 +18,6 @@ logger = logging.getLogger(__name__)
 # 每个问题最多的工具调用轮数，作为防止失控和控制费用的安全阀；上下文增长由 M1/M2 兜底。
 # 用完后强制作答，回答标记 limited，用户可回复“继续”接着分析。
 MAX_TOOL_ITERATIONS = 60
-MAX_ANSWER_TOKENS = 4096
 # 已授权项目清单保存在本机，不提交到仓库（见 .gitignore 中的 data/）。
 AUTHORIZED_PROJECTS_FILE = Path(__file__).resolve().parents[3] / "data" / "authorized_projects.json"
 # 命令行和网页的所有会话共用同一份清单。
@@ -53,7 +52,8 @@ class ChatOptions:
     """每次问答传给 Agent 的运行参数。"""
 
     max_tool_iterations: int = MAX_TOOL_ITERATIONS
-    max_tokens: int = MAX_ANSWER_TOKENS
+    # 单次请求的输出上限；None 表示使用配置 LLM_MAX_OUTPUT_TOKENS（见 create_chat_agent）。
+    max_tokens: int | None = None
     # 模型服务的专有参数（如关闭思考模式）由配置 LLM_EXTRA_BODY 提供，见 create_chat_agent。
 
     def run_kwargs(self) -> dict[str, Any]:
@@ -152,8 +152,11 @@ class CodeChatSession:
             try:
                 for event in self.agent.run_stream(question, should_stop=stop_requested, **self.options.run_kwargs()):
                     if event["type"] == "done" and not event.get("answer", "").strip():
-                        yield emit({"type": "error", "code": "empty_answer",
-                                    "message": "模型未返回有效回答，请检查模型配置和服务状态"})
+                        truncated = (event.get("usage") or {}).get("length_stops")
+                        message = ("模型输出达到长度上限，思考尚未结束就被截断，没有产生回答；"
+                                   "请调大配置 LLM_MAX_OUTPUT_TOKENS（部分服务的思考内容也计入该上限）"
+                                   if truncated else "模型未返回有效回答，请检查模型配置和服务状态")
+                        yield emit({"type": "error", "code": "empty_answer", "message": message})
                         return
                     answered = answered or event["type"] == "done"
                     yield emit(event)

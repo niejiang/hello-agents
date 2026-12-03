@@ -7,7 +7,7 @@ from unittest.mock import ANY, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from app.services.chat_service import (
-    MAX_ANSWER_TOKENS, MAX_TOOL_ITERATIONS, CodeChatSession, EmptyAnswerError, ProjectPathError, SessionBusyError,
+    MAX_TOOL_ITERATIONS, CodeChatSession, EmptyAnswerError, ProjectPathError, SessionBusyError,
     open_project,
 )
 from app.services.session_store import SessionStore
@@ -41,9 +41,8 @@ class ChatServiceTests(unittest.TestCase):
         self.assertEqual(session.ask('  问题  '), '回答')
         self.create_agent.assert_called_once_with(session.projects, session.permissions)
         self.agent.run_stream.assert_called_once_with(
-            '问题', should_stop=ANY, max_tool_iterations=MAX_TOOL_ITERATIONS, max_tokens=MAX_ANSWER_TOKENS,
+            '问题', should_stop=ANY, max_tool_iterations=MAX_TOOL_ITERATIONS, max_tokens=None,
         )
-        self.assertEqual(MAX_ANSWER_TOKENS, 4096)
 
     def test_ask_rejects_empty_question_and_answer(self):
         session = CodeChatSession(authorized=AuthorizedProjects(None))
@@ -51,6 +50,15 @@ class ChatServiceTests(unittest.TestCase):
             session.ask('   ')
         self.agent.run_stream.return_value = iter([done(' ')])
         with self.assertRaises(EmptyAnswerError):
+            session.ask('问题')
+
+    def test_empty_answer_after_length_stop_names_the_setting(self):
+        """输出达到长度上限导致没有回答时，报错说明原因和应调整的配置。"""
+        event = done(' ')
+        event['usage'] = {'length_stops': 1}
+        self.agent.run_stream.return_value = iter([event])
+        session = CodeChatSession(authorized=AuthorizedProjects(None))
+        with self.assertRaisesRegex(EmptyAnswerError, 'LLM_MAX_OUTPUT_TOKENS'):
             session.ask('问题')
 
     def test_agent_exception_becomes_error_event(self):
