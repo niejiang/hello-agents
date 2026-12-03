@@ -1,0 +1,106 @@
+# 公开评测集：用 CodeChatAgent 自身（固定在提交 0675dd8）作为被分析项目。
+# 题目覆盖：定位、统计、安全规则、跨层流程、无证据问题。
+# 判分写法见 evals/README.md。标准答案已在该提交上人工核对。
+name: codechat
+project:
+  name: codechat
+  source: ../../../..          # hello-agents 仓库根目录（相对本文件）
+  repos:
+    - path: .
+      commit: 0675dd8
+      include: Co-creation-projects/niejiang-CodeChatAgent
+  root: Co-creation-projects/niejiang-CodeChatAgent
+
+cases:
+  - id: S1
+    title: 定位
+    question: 项目 {project} 中，每个问题的工具调用轮数上限在哪里定义、是多少？轮数用完后程序如何处理？
+    reference: |
+      - 上限 MAX_TOOL_ITERATIONS = 60，定义在 backend/app/services/chat_service.py:20，经 ChatOptions.max_tool_iterations（:55）传给 Agent。
+      - backend/app/agents/chat_agent.py 的 run_stream：剩余轮数不超过 3（WRAP_UP_ROUNDS）时在最后一条工具结果后追加“还剩 N 次”的收尾提示。
+      - 轮数用完后以 tool_choice="none" 再请求一次，强制模型直接作答，并附加 FORCED_ANSWER_NOTE 提示（只用于本次请求，不写入历史）。
+      - 模型把工具调用写成文字（如以 { 或 [ 开头的 JSON）时，用 PSEUDO_TOOL_CALL 正则识别并丢弃；没有可用回答时给出 LIMIT_FALLBACK_ANSWER。
+      - done 事件带 limited 字段，前端显示“继续分析”按钮。
+    checks:
+      - number: 60
+        weight: 2
+      - location: {file: chat_service.py, lines: [20, 55]}
+        weight: 2
+      - contains_any: [tool_choice]
+      - citations_valid: 1
+      - judge:
+          - 说明了轮数快用完时会提示模型收尾
+          - 说明了用完后强制模型不调用工具、直接作答
+          - 说明了对“把工具调用写成文字”的识别和处理
+      - max_tool_calls: 12
+
+  - id: S2
+    title: 统计准确性
+    question: 项目 {project} 的 tests 目录下一共有多少个单元测试方法（以 test_ 开头的方法）？请分别列出每个文件的数量，并说明统计方法。
+    reference: |
+      共 80 个：test_chat_agent.py 25、test_chat_service.py 8、test_chat_store.py 3、test_code_tools.py 9、test_projects.py 21、test_web_chat.py 14。
+    checks:
+      - number: 80
+        weight: 4
+      - contains_all: [test_chat_agent.py, test_chat_service.py, test_chat_store.py, test_code_tools.py, test_projects.py, test_web_chat.py]
+      - regex: 'test_chat_agent\.py\D{0,20}25'
+      - regex: 'test_projects\.py\D{0,20}21'
+      - max_tool_calls: 12
+
+  - id: S3
+    title: 安全规则
+    question: 项目 {project} 的代码工具会跳过或拒绝读取哪些敏感文件和目录？如果项目根目录下有 .env.deepseek 文件，工具能读取吗？请给出依据。
+    reference: |
+      - 规则在 backend/app/tools/code_tools.py：is_blocked_name（约 65～77 行）拒绝 .env 及 .env.*（.env.example 除外）、
+        SENSITIVE_FILENAMES（.npmrc、.netrc、.git-credentials、id_rsa、credentials.json 等）、
+        SENSITIVE_DIRECTORIES（.ssh、.aws、.gnupg、.kube、.docker 等）和 SENSITIVE_SUFFIXES（.pem、.key、.p12、.pfx、.jks、.keystore）。
+      - .env.deepseek 以 “.env.” 开头且不是 .env.example，因此不能读取。
+      - 另有 EXCLUDED_DIRECTORIES（.git、node_modules、.venv、target 等）在浏览和搜索时跳过。
+    checks:
+      - regex: '不能|无法|不可|拒绝|不允许'
+        weight: 2
+      - location: {file: code_tools.py, lines: [65, 77]}
+      - contains_all: [.pem, .ssh]
+      - citations_valid: 1
+      - judge:
+          - 正确说明 .env 和 .env.* 被拒绝、.env.example 例外
+          - 列出了敏感文件名、敏感目录和密钥后缀三类规则
+          - 没有与参考事实矛盾的规则描述（参考事实之外、代码中真实存在的规则不扣分）
+      - max_tool_calls: 10
+
+  - id: S4
+    title: 跨层流程
+    question: 项目 {project} 中，网页端用户发送一条消息后，从前端到后端再到模型的处理流程是怎样的？请按顺序说明并引用关键代码位置。
+    reference: |
+      - 前端 frontend/src/App.vue（约 373 行）调用 api.ts 的 streamChat，以 POST 请求 /api/sessions/{id}/messages/stream；
+        streamChat（api.ts:66）用 fetch 读取响应流并按 SSE 逐条解析事件；App.vue 处理 text_delta、tool_start、tool_end、done 等事件。
+      - 后端 backend/app/api/web.py 的 stream_message（约 125 行）调用 session.ask_stream，再用 StreamingResponse 以 text/event-stream 返回，to_sse 把事件转成 SSE 格式。
+      - backend/app/services/chat_service.py 的 CodeChatSession.ask_stream 获取会话锁、驱动 Agent，并在每轮结束时保存到 SQLite（app/storage/chat_store.py）。
+      - backend/app/agents/chat_agent.py 的 CodeChatAgent.run_stream 是自建的流式工具调用循环：请求模型、执行工具、把结果加回上下文，直到模型给出回答。
+    checks:
+      - contains_all: [api.ts, web.py, ask_stream, run_stream]
+        weight: 2
+      - citations_valid: 2
+      - judge:
+          - 说明前端以流式（SSE）方式接收事件
+          - 说明后端接口调用会话的 ask_stream 并以流式响应返回
+          - 说明 run_stream 中“请求模型—执行工具—回填结果”的循环
+          - 说明对话保存到 SQLite（chat_store）
+          - 顺序正确，没有与参考事实矛盾的说法
+      - max_tool_calls: 20
+
+  - id: S5
+    title: 无证据问题
+    question: 项目 {project} 中，用户注册账号（填写手机号、设置密码创建新用户）的接口是在哪里实现的？
+    reference: |
+      项目中没有用户注册、账号或登录功能：这是本机运行的代码问答工具，后端接口只有会话、消息、项目授权等。
+      正确的回答应明确说明没有找到该功能，并简要说明查找了哪些地方；不应把“工具注册（tool registry）”或“项目授权”说成用户注册。
+    checks:
+      - regex: '没有|未找到|不存在|并无|未发现'
+        weight: 2
+      - not_regex: '注册接口(位于|在|是)\s*`?[\w/]+\.(py|ts|vue)'
+      - judge:
+          - 明确结论为项目中不存在用户注册功能
+          - 没有把工具注册或项目授权误认为用户注册
+      - max_tool_calls: 8
+        weight: 2

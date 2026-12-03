@@ -1,0 +1,14 @@
+# 各模型价格（每百万 Token），用于估算评测费用。价格变动时直接修改这里。
+# qwen3.7-plus：百炼北京区域，输入 256K 以内档；隐式缓存命中按输入价 20% 计。
+qwen3.7-plus:
+  currency: 元
+  input: 2
+  cached: 0.4
+  output: 8
+
+# deepseek-v4-pro：按工作日高峰时段（北京时间 9–12、14–18 点）计价，其他时段半价。
+deepseek-v4-pro:
+  currency: 美元
+  input: 1.32
+  cached: 0.044
+  output: 3.96

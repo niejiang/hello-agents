@@ -10,3 +10,7 @@ dist/
 *.db
 !tests/test_*.py
 data/
+# 评测：运行结果、项目快照和本地私有评测集（含公司代码信息，不提交）
+evals/runs/
+evals/.snapshots/
+evals/suites/local/

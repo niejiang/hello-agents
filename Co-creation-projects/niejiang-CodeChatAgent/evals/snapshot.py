@@ -1,0 +1,92 @@
+"""被评测项目的快照：把每个子仓库固定到某个提交，导出到独立目录。
+
+评测题的标准答案只对某个代码版本成立。被评测项目一改动，答案就可能失效，
+前后两次的分数也就失去了可比性。所以评测时不直接分析工作目录，而是用
+`git archive` 把每个仓库在指定提交时的已跟踪文件导出成快照，所有运行都基于这份快照。
+
+快照的特点：
+- 内容只由“仓库 + 提交”决定，与工作区是否有未提交修改、是否新增日志或依赖缓存无关；
+- 只包含已跟踪文件，不包含 node_modules、target、日志等，评测更稳定；
+- 目录名带配置的哈希，换了提交就会导出新快照，旧快照保留，便于对比。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import subprocess
+import tarfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class RepoPin:
+    """一个固定到提交的仓库：source 下的 path 子目录是 git 仓库，commit 为固定的提交。"""
+
+    path: str
+    commit: str
+    include: str | None = None  # 只导出仓库中的这个子目录（如大仓库里的某个项目）
+
+
+@dataclass(frozen=True)
+class ProjectSpec:
+    name: str
+    source: Path
+    repos: tuple[RepoPin, ...]
+    root: str = "."  # 快照中作为被分析项目根目录的子路径
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], base: Path) -> "ProjectSpec":
+        source = Path(data["source"]).expanduser()
+        if not source.is_absolute():
+            source = (base / source).resolve()
+        repos = tuple(RepoPin(str(r["path"]), str(r["commit"]), r.get("include")) for r in data["repos"])
+        return cls(data["name"], source, repos, data.get("root", "."))
+
+    def digest(self) -> str:
+        payload = json.dumps([[r.path, r.commit, r.include] for r in self.repos], sort_keys=True)
+        return hashlib.sha256(payload.encode()).hexdigest()[:10]
+
+
+def _git(repo: Path, *args: str) -> bytes:
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+    if result.returncode:
+        raise RuntimeError(f"git {' '.join(args)} 失败（{repo}）：{result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def ensure_snapshot(spec: ProjectSpec, snapshots_dir: Path) -> Path:
+    """导出快照（已存在则直接复用），返回被分析项目的根目录。"""
+    target = snapshots_dir / f"{spec.name}-{spec.digest()}"
+    done_marker = target / ".snapshot-complete"
+    if not done_marker.exists():
+        target.mkdir(parents=True, exist_ok=True)
+        for pin in spec.repos:
+            repo = (spec.source / pin.path).resolve()
+            args = ["archive", "--format=tar", pin.commit]
+            if pin.include:
+                args.append(pin.include)
+            data = _git(repo, *args)
+            destination = (target / pin.path).resolve()
+            destination.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                archive.extractall(destination, filter="data")
+        done_marker.write_text(json.dumps([[r.path, r.commit] for r in spec.repos]), encoding="utf-8")
+    root = (target / spec.root).resolve()
+    if not root.is_dir():
+        raise RuntimeError(f"快照中不存在项目根目录：{root}")
+    return root
+
+
+def current_heads(source: Path, paths: list[str]) -> dict[str, dict[str, Any]]:
+    """查看各仓库当前的提交和未提交修改数量，用于新建或更新评测集时固定版本。"""
+    heads = {}
+    for path in paths:
+        repo = source / path
+        commit = _git(repo, "rev-parse", "--short", "HEAD").decode().strip()
+        dirty = len([line for line in _git(repo, "status", "--porcelain").decode().splitlines() if line])
+        heads[path] = {"commit": commit, "dirty_files": dirty}
+    return heads

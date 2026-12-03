@@ -1,0 +1,289 @@
+"""运行评测集：在固定版本的项目快照上逐题提问，记录过程、判分，并与基线对比。
+
+用法（在项目根目录执行）：
+    .venv/bin/python evals/run_eval.py evals/suites/codechat.yaml
+    .venv/bin/python evals/run_eval.py evals/suites/local/private.yaml --only Q7,Q9 --repeat 2
+    .venv/bin/python evals/run_eval.py SUITE --baseline evals/runs/xxx.json   # 与某次运行对比
+    .venv/bin/python evals/run_eval.py SUITE --rescore evals/runs/xxx.json    # 只重新判分，不再调用被测模型
+    .venv/bin/python evals/run_eval.py SUITE --heads                          # 查看各仓库当前提交，用于更新固定版本
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import statistics
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+EVALS_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = EVALS_DIR.parent
+sys.path.insert(0, str(PROJECT_ROOT / "backend"))
+sys.path.insert(0, str(EVALS_DIR))
+
+from graders import FileIndex, Transcript, grade_case  # noqa: E402
+from snapshot import ProjectSpec, current_heads, ensure_snapshot  # noqa: E402
+
+MODEL_VARIABLES = ("LLM_MODEL_ID", "LLM_API_KEY", "LLM_BASE_URL", "LLM_EXTRA_BODY",
+                   "LLM_MAX_INPUT_TOKENS", "LLM_CONTEXT_BUDGET")
+
+
+def load_suite(path: Path) -> dict[str, Any]:
+    suite = yaml.safe_load(path.read_text(encoding="utf-8"))
+    suite["_spec"] = ProjectSpec.from_dict(suite["project"], path.parent)
+    return suite
+
+
+def agent_version() -> str:
+    """被测 agent 的代码版本：提交号，有未提交修改时加 +dirty。"""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(PROJECT_ROOT), *args], capture_output=True, text=True).stdout.strip()
+    commit = git("rev-parse", "--short", "HEAD") or "unknown"
+    dirty = git("status", "--porcelain", "--", "backend")
+    return commit + ("+dirty" if dirty else "")
+
+
+def load_model_env(env_file: Path) -> None:
+    """被测模型的配置只来自配置文件：先清掉终端里可能残留的同名变量。"""
+    for name in MODEL_VARIABLES:
+        os.environ.pop(name, None)
+    from app.config import load_env
+    load_env(str(env_file))
+
+
+def make_judge(env_file: Path | None, model: str | None) -> tuple[Callable[[str], str] | None, str | None]:
+    if env_file is None:
+        return None, None
+    from dotenv import dotenv_values
+    from openai import OpenAI
+    values = dotenv_values(env_file)
+    client = OpenAI(api_key=values["LLM_API_KEY"], base_url=values["LLM_BASE_URL"], timeout=120)
+    model = model or values["LLM_MODEL_ID"]
+    extra_body = json.loads(values.get("LLM_EXTRA_BODY") or "{}")
+
+    def complete(prompt: str) -> str:
+        response = client.chat.completions.create(
+            model=model, messages=[{"role": "user", "content": prompt}], temperature=0, extra_body=extra_body)
+        return response.choices[0].message.content or ""
+    return complete, model
+
+
+def estimate_cost(usage: dict[str, Any], price: dict[str, Any] | None) -> float | None:
+    if not price or not usage:
+        return None
+    cached = usage.get("cached_tokens", 0)
+    fresh = usage.get("prompt_tokens", 0) - cached
+    return (fresh * price["input"] + cached * price["cached"] + usage.get("completion_tokens", 0) * price["output"]) / 1e6
+
+
+def run_case(session: Any, question: str) -> dict[str, Any]:
+    """提问一次，收集回答、工具调用、用量和耗时。"""
+    record: dict[str, Any] = {"question": question, "tools": [], "notes": [], "thinking": ""}
+    start = time.time()
+    try:
+        for event in session.ask_stream(question):
+            kind = event["type"]
+            if kind == "thinking_delta":
+                record["thinking"] += event["text"]
+            elif kind == "tool_start":
+                record["tools"].append({"name": event["name"], "arguments": event.get("arguments")})
+            elif kind == "tool_end" and record["tools"]:
+                record["tools"][-1].update(ok=event.get("ok"), summary=str(event.get("summary", ""))[:120])
+            elif kind in ("context_trimmed", "retrying"):
+                record["notes"].append(f"{kind}: {event.get('reason') or event.get('count')}")
+            elif kind == "done":
+                record.update(answer=event["answer"], usage=event["usage"], limited=event.get("limited"))
+            elif kind in ("error", "stopped"):
+                record["error"] = event.get("message", kind)
+    except Exception as exc:  # 评测不因单题失败中断
+        record["error"] = repr(exc)
+    record["seconds"] = round(time.time() - start, 1)
+    record.setdefault("answer", "")
+    return record
+
+
+def grade_record(case: dict[str, Any], record: dict[str, Any], index: FileIndex,
+                 judge: Callable[[str], str] | None, price: dict[str, Any] | None) -> None:
+    transcript = Transcript(record["question"], record.get("answer", ""), record.get("tools", []))
+    score, checks = grade_case(case, transcript, index, judge)
+    if record.get("error") and not record.get("answer"):
+        score = 0.0
+    record["score"] = score
+    record["checks"] = [c.to_dict() for c in checks]
+    record["cost"] = estimate_cost(record.get("usage") or {}, price)
+
+
+def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
+    by_case: dict[str, list[dict[str, Any]]] = {}
+    for r in records:
+        by_case.setdefault(r["id"], []).append(r)
+    cases = {}
+    for case_id, runs in by_case.items():
+        scores = [r["score"] for r in runs]
+        cases[case_id] = {
+            "title": runs[0]["title"],
+            "score": round(statistics.mean(scores), 2),
+            "min": min(scores), "max": max(scores),
+            "tools": round(statistics.mean(len(r["tools"]) for r in runs), 1),
+            # 费用由请求轮数决定：模型一次请求可并行发出多个工具调用。
+            "requests": round(statistics.mean((r.get("usage") or {}).get("requests", 0) for r in runs), 1),
+            "prompt_tokens": round(statistics.mean((r.get("usage") or {}).get("prompt_tokens", 0) for r in runs)),
+            "cache_hit": _hit_rate(runs),
+            "cost": round(sum(r["cost"] or 0 for r in runs) / len(runs), 3) if runs[0].get("cost") is not None else None,
+            "seconds": round(statistics.mean(r["seconds"] for r in runs), 1),
+        }
+    total = {
+        "score": round(statistics.mean(c["score"] for c in cases.values()), 2) if cases else 0,
+        "cost": round(sum(r["cost"] or 0 for r in records), 2),
+        "seconds": round(sum(r["seconds"] for r in records), 1),
+        "tools": sum(len(r["tools"]) for r in records),
+        "requests": sum((r.get("usage") or {}).get("requests", 0) for r in records),
+        "reasoning_tokens": sum((r.get("usage") or {}).get("reasoning_tokens", 0) for r in records),
+    }
+    return {"cases": cases, "total": total}
+
+
+def _hit_rate(runs: list[dict[str, Any]]) -> float | None:
+    prompt = sum((r.get("usage") or {}).get("prompt_tokens", 0) for r in runs)
+    cached = sum((r.get("usage") or {}).get("cached_tokens", 0) for r in runs)
+    return round(cached / prompt, 3) if prompt else None
+
+
+def print_report(summary: dict[str, Any], baseline: dict[str, Any] | None, currency: str) -> None:
+    base = (baseline or {}).get("summary", {}).get("cases", {})
+    header = f"{'题目':<18}{'得分':>7}{'区间':>12}{'基线':>7}{'变化':>7}{'工具':>6}{'请求':>6}{'输入Token':>11}{'缓存':>6}{'费用':>8}{'秒':>7}"
+    print("\n" + header)
+    print("-" * 101)
+    for case_id, c in summary["cases"].items():
+        b = base.get(case_id)
+        delta = f"{c['score'] - b['score']:+.1f}" if b else ""
+        span = f"{c['min']:.1f}~{c['max']:.1f}" if c["min"] != c["max"] else ""
+        hit = f"{c['cache_hit']:.0%}" if c["cache_hit"] is not None else "-"
+        cost = f"{c['cost']:.2f}" if c["cost"] is not None else "-"
+        label = f"{case_id} {c['title']}"
+        print(f"{label:<18}{c['score']:>7.1f}{span:>12}{(b['score'] if b else ''):>7}{delta:>7}"
+              f"{c['tools']:>6}{c.get('requests', 0):>6}{c['prompt_tokens']:>11}{hit:>6}{cost:>8}{c['seconds']:>7}")
+    t = summary["total"]
+    line = (f"\n平均得分 {t['score']}  工具调用共 {t['tools']} 次  请求 {t.get('requests', 0)} 次  思考 {t.get('reasoning_tokens', 0)} Token  "
+            f"费用约 {t['cost']} {currency}  耗时 {t['seconds']} 秒")
+    if baseline:
+        bt = baseline["summary"]["total"]
+        line += f"\n基线     {bt['score']}  工具调用共 {bt['tools']} 次  费用约 {bt['cost']} {currency}  耗时 {bt['seconds']} 秒"
+    print(line)
+
+
+def print_failures(records: list[dict[str, Any]]) -> None:
+    print("\n扣分明细：")
+    for r in records:
+        lost = [c for c in r["checks"] if c["score"] < 1 and c["weight"]]
+        if lost or r.get("error"):
+            print(f"- {r['id']}（第 {r['attempt']} 次）{r['score']}" + (f"  错误：{r['error']}" if r.get("error") else ""))
+            for c in lost:
+                print(f"    {c['type']} {c['score']:.2f}×{c['weight']:g}：{c['detail']}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="CodeChatAgent 评测")
+    parser.add_argument("suite", type=Path)
+    parser.add_argument("--env", type=Path, default=PROJECT_ROOT / ".env", help="被测模型的配置文件")
+    parser.add_argument("--judge-env", default=None,
+                        help="判分模型的配置文件，默认用 .env.judge（不存在时与 --env 相同）；填 none 不用模型判分")
+    parser.add_argument("--judge-model", default=None, help="覆盖判分模型名称")
+    parser.add_argument("--only", default=None, help="只运行这些题，逗号分隔，如 Q7,Q9")
+    parser.add_argument("--repeat", type=int, default=1, help="每题运行次数，用于观察波动")
+    parser.add_argument("--baseline", type=Path, default=None, help="用于对比的历史运行结果")
+    parser.add_argument("--rescore", type=Path, default=None, help="对历史运行结果重新判分，不再提问")
+    parser.add_argument("--extra-body", default=None,
+                        help='本次运行覆盖被测模型的 LLM_EXTRA_BODY，用于对比实验，如 \'{"enable_thinking": true}\'')
+    parser.add_argument("--heads", action="store_true", help="只显示各仓库当前提交")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.WARNING)
+
+    suite = load_suite(args.suite)
+    spec: ProjectSpec = suite["_spec"]
+    if args.heads:
+        print(json.dumps(current_heads(spec.source, [r.path for r in spec.repos]), ensure_ascii=False, indent=1))
+        return
+
+    root = ensure_snapshot(spec, EVALS_DIR / ".snapshots")
+    index = FileIndex(root)
+    cases = [c for c in suite["cases"] if not args.only or c["id"] in args.only.split(",")]
+    # 判分标准应固定，不随被测 agent 的配置（如是否开启思考）变化，因此默认使用单独的判分配置。
+    default_judge = PROJECT_ROOT / ".env.judge"
+    judge_env = (None if args.judge_env == "none" else Path(args.judge_env) if args.judge_env
+                 else default_judge if default_judge.exists() else args.env)
+    judge, judge_model = make_judge(judge_env, args.judge_model)
+    prices = yaml.safe_load((EVALS_DIR / "prices.yaml").read_text(encoding="utf-8"))
+
+    if args.rescore:
+        previous = json.loads(args.rescore.read_text(encoding="utf-8"))
+        meta, records = previous["meta"], previous["records"]
+        by_id = {c["id"]: c for c in suite["cases"]}
+        records = [r for r in records if r["id"] in by_id and (not args.only or r["id"] in args.only.split(","))]
+    else:
+        load_model_env(args.env)
+        if args.extra_body is not None:
+            json.loads(args.extra_body)  # 提前校验格式
+            os.environ["LLM_EXTRA_BODY"] = args.extra_body
+        from app.projects.authorized import AuthorizedProjects
+        from app.services.chat_service import CodeChatSession
+        model = os.environ["LLM_MODEL_ID"]
+        meta = {"suite": suite["name"], "model": model, "extra_body": os.environ.get("LLM_EXTRA_BODY", ""),
+                "agent": agent_version(), "snapshot": spec.digest(),
+                "started": datetime.now().isoformat(timespec="seconds"), "repeat": args.repeat}
+        records = []
+        # 每题跑完即写入进度文件：中途中断时已花费的结果不丢失，可用 --rescore 对它判分。
+        partial = EVALS_DIR / "runs" / f"{suite['name']}-{datetime.now():%Y%m%d-%H%M%S}.partial.json"
+        partial.parent.mkdir(exist_ok=True)
+        for attempt in range(1, args.repeat + 1):
+            sessions: dict[str, Any] = {}
+            for case in cases:
+                key = case.get("session")
+                session = sessions.get(key) if key else None
+                if session is None:
+                    # 授权清单只放在内存中，不影响本机网页端的已授权项目。
+                    session = CodeChatSession(authorized=AuthorizedProjects(None))
+                    if key:
+                        sessions[key] = session
+                question = case["question"].format(project=root)
+                record = run_case(session, question)
+                record.update(id=case["id"], title=case["title"], attempt=attempt)
+                records.append(record)
+                partial.write_text(json.dumps({"meta": meta, "records": records}, ensure_ascii=False, indent=1),
+                                   encoding="utf-8")
+                print(f"{case['id']} 第 {attempt} 次：{record['seconds']} 秒，工具 {len(record['tools'])} 次"
+                      + (f"，错误 {record['error']}" if record.get("error") else ""), flush=True)
+
+    meta.update(judge_model=judge_model, judge_env=judge_env.name if judge_env else None, graded=datetime.now().isoformat(timespec="seconds"))
+    price = prices.get(meta["model"])
+    by_id = {c["id"]: c for c in suite["cases"]}
+    for record in records:
+        grade_record(by_id[record["id"]], record, index, judge, price)
+
+    summary = summarize(records)
+    runs_dir = EVALS_DIR / "runs"
+    runs_dir.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = runs_dir / f"{suite['name']}-{stamp}{'-rescored' if args.rescore else ''}.json"
+    out.write_text(json.dumps({"meta": meta, "summary": summary, "records": records}, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    if not args.rescore:
+        partial.unlink(missing_ok=True)
+
+    baseline = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
+    print(f"\n模型 {meta['model']}  参数 {meta.get('extra_body', '')}  agent {meta['agent']}  快照 {meta['snapshot']}  判分 {judge_model or '仅代码判分'}")
+    print_report(summary, baseline, (price or {}).get("currency", ""))
+    print_failures(records)
+    print(f"\n结果已保存：{out}")
+
+
+if __name__ == "__main__":
+    main()
