@@ -30,6 +30,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "backend"))
 sys.path.insert(0, str(EVALS_DIR))
 
 from graders import FileIndex, Transcript, grade_case  # noqa: E402
+from presentation import check_presentation  # noqa: E402
 from snapshot import ProjectSpec, current_heads, ensure_snapshot  # noqa: E402
 
 MODEL_VARIABLES = ("LLM_MODEL_ID", "LLM_API_KEY", "LLM_BASE_URL", "LLM_EXTRA_BODY",
@@ -120,6 +121,7 @@ def grade_record(case: dict[str, Any], record: dict[str, Any], index: FileIndex,
     record["score"] = score
     record["checks"] = [c.to_dict() for c in checks]
     record["cost"] = estimate_cost(record.get("usage") or {}, price)
+    record["presentation"] = check_presentation(record["question"], record.get("answer", ""), case.get("cite"))
 
 
 def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -149,8 +151,25 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
         "requests": sum((r.get("usage") or {}).get("requests", 0) for r in records),
         "duplicate_calls": sum((r.get("context") or {}).get("duplicate_calls", 0) for r in records),
         "reasoning_tokens": sum((r.get("usage") or {}).get("reasoning_tokens", 0) for r in records),
+        "presentation": summarize_presentation(records),
     }
     return {"cases": cases, "total": total}
+
+
+def summarize_presentation(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """呈现的代码检查汇总（只统计有 presentation 字段的回答）。"""
+    checks = [r["presentation"] for r in records if r.get("answer") and r.get("presentation")]
+    if not checks:
+        return {}
+    return {
+        "render_issues": sum(bool(c["render_issues"]) for c in checks),
+        "missing_citation": sum(c["missing_citation"] for c in checks),
+        "process_opening": sum(c["process_opening"] for c in checks),
+        "diagrams": sum(c["diagrams"] > 0 for c in checks),
+        "chars": round(statistics.mean(c["chars"] for c in checks)),
+        "code_share": round(statistics.mean(c["code_share"] for c in checks), 2),
+        "answers": len(checks),
+    }
 
 
 def _hit_rate(runs: list[dict[str, Any]]) -> float | None:
@@ -180,6 +199,12 @@ def print_report(summary: dict[str, Any], baseline: dict[str, Any] | None, curre
         bt = baseline["summary"]["total"]
         line += f"\n基线     {bt['score']}  工具调用共 {bt['tools']} 次  费用约 {bt['cost']} {currency}  耗时 {bt['seconds']} 秒"
     print(line)
+    for label, data in (("呈现", t.get("presentation")),
+                        ("基线呈现", summarize_presentation(baseline["records"]) if baseline else None)):
+        if data:
+            print(f"{label}：{data['answers']} 份回答，显示问题 {data['render_issues']}，该引用未引用 {data['missing_citation']}，"
+                  f"过程叙述开头 {data['process_opening']}，用流程图 {data['diagrams']}，平均 {data['chars']} 字，"
+                  f"代码块占比 {data['code_share']:.0%}")
 
 
 def print_failures(records: list[dict[str, Any]]) -> None:
@@ -281,6 +306,11 @@ def main() -> None:
         partial.unlink(missing_ok=True)
 
     baseline = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
+    if baseline:
+        # 早期的结果没有呈现检查，现场补算（纯代码检查，不调用模型）。
+        for r in baseline["records"]:
+            if "presentation" not in r and r["id"] in by_id:
+                r["presentation"] = check_presentation(r["question"], r.get("answer", ""), by_id[r["id"]].get("cite"))
     print(f"\n模型 {meta['model']}  参数 {meta.get('extra_body', '')}  agent {meta['agent']}  快照 {meta['snapshot']}  判分 {judge_model or '仅代码判分'}")
     if judge_model and judge_model == meta["model"]:
         print("注意：判分模型与被测模型相同，判分可能偏向它自己的表述方式；对比不同模型时以代码检查项为主。")

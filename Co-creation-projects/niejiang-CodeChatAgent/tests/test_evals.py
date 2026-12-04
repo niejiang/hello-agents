@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
 
 from graders import FileIndex, Transcript, extract_citations, grade_case, parse_judge  # noqa: E402
+from presentation import check_presentation, compare_pair, presentation_stats, render_issues  # noqa: E402
 from snapshot import ProjectSpec, RepoPin, ensure_snapshot  # noqa: E402
 
 
@@ -124,6 +125,45 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual((root / "repo" / "a.txt").read_text(encoding="utf-8"), "v1")
             self.assertFalse((root / "repo" / "untracked.log").exists())
             self.assertEqual(ensure_snapshot(spec, Path(tmp) / "snapshots"), root)  # 已存在时复用
+
+
+class PresentationTests(unittest.TestCase):
+    def test_well_formed_answer_has_no_issues(self):
+        answer = "结论\n\n| 文件 | 行 |\n|---|---|\n| `a|b.py` | 3 |\n\n````md\n```\n````"
+        self.assertEqual(render_issues(answer), [])
+
+    def test_reports_unclosed_fence_and_bad_table_row(self):
+        issues = render_issues("| a | b |\n|---|---|\n| 1 | 2 | 3 |\n\n```py\nx = 1")
+        self.assertEqual(len(issues), 2)
+        self.assertIn("第 3 行", issues[0])
+        self.assertIn("没有闭合", issues[1])
+
+    def test_stats(self):
+        stats = presentation_stats("现在我已经收集了足够的信息。\n\n```mermaid\nflowchart LR\nA-->B\n```")
+        self.assertTrue(stats["process_opening"])
+        self.assertEqual(stats["diagrams"], 1)
+        self.assertGreater(stats["code_share"], 0.5)
+        self.assertFalse(presentation_stats("## 根据代码分析，结论如下")["process_opening"])
+
+    def test_citation_needed_by_wording_or_case_setting(self):
+        self.assertTrue(check_presentation("登录接口在哪里？", "在 LoginController 里")["missing_citation"])
+        self.assertFalse(check_presentation("登录接口在哪里？", "见 a/Login.java:12")["missing_citation"])
+        self.assertFalse(check_presentation("回调在哪里处理？", "项目里没有", cite=False)["missing_citation"])
+
+    def test_pair_comparison_swaps_order_and_ties_on_disagreement(self):
+        prompts = []
+
+        def always_a(prompt):
+            prompts.append(prompt)
+            return '{"better": "A", "reason": "r"}'
+        result = compare_pair("问题", "第一份", "第二份", always_a)
+        self.assertEqual(result["winner"], "tie")  # 总选 A 位：两种顺序结论相反
+        self.assertLess(prompts[0].index("第一份"), prompts[0].index("第二份"))
+        self.assertLess(prompts[1].index("第二份"), prompts[1].index("第一份"))
+
+        def prefers_second(prompt):
+            return '{"better": "%s"}' % ("A" if prompt.index("第二份") < prompt.index("第一份") else "B")
+        self.assertEqual(compare_pair("问题", "第一份", "第二份", prefers_second)["winner"], "second")
 
 
 if __name__ == "__main__":
