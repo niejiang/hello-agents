@@ -86,6 +86,10 @@
 因此评测集在 `project.repos` 中为每个仓库写明提交号。运行时用 `git archive` 导出这些提交中的已跟踪文件，作为快照。
 快照与工作区是否有未提交修改、日志或依赖缓存都无关。换了提交号就会导出新的快照，更新提交后需要重新核对标准答案。
 
+只导出大仓库中的某个子目录时（`include`），建议同时设 `flatten: true`，把子目录内容直接放在快照根目录下。
+否则快照路径会形如 `…/niejiang-CodeChatAgent/evals/.snapshots/codechat-xxx/Co-creation-projects/niejiang-CodeChatAgent`，
+同一段路径出现两次，模型会以为题目里的路径写重复了，把它“纠正”成真实项目路径，从而打开错误的目录。
+
 ## 注意事项
 
 - **波动**：同一题多跑几次分数可能不同。只跑一次时，相差 0.5 分以内不算改进；需要下结论时用 `--repeat`。

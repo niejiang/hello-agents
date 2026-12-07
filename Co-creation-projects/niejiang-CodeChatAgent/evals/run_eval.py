@@ -278,6 +278,9 @@ def main() -> None:
                 if session is None:
                     # 授权清单只放在内存中，不影响本机网页端的已授权项目。
                     session = CodeChatSession(authorized=AuthorizedProjects(None))
+                    # 评测时没有人确认访问：模型打开题目之外的路径（如把快照路径“纠正”成真实项目）时立即按未确认处理，
+                    # 不再等满 120 秒；模型需要自己改回题目中的路径，多出的调用照常计入。
+                    session.permissions.timeout = 0
                     if key:
                         sessions[key] = session
                 question = case["question"].format(project=root)

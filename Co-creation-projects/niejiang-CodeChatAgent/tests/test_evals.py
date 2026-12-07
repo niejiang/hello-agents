@@ -126,6 +126,26 @@ class SnapshotTests(unittest.TestCase):
             self.assertFalse((root / "repo" / "untracked.log").exists())
             self.assertEqual(ensure_snapshot(spec, Path(tmp) / "snapshots"), root)  # 已存在时复用
 
+    def test_snapshot_flatten_drops_parent_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "src" / "repo"
+            (repo / "group" / "app").mkdir(parents=True)
+            git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)  # noqa: E731
+            git("init", "-q")
+            (repo / "group" / "app" / "main.py").write_text("print(1)", encoding="utf-8")
+            (repo / "other.txt").write_text("x", encoding="utf-8")
+            git("add", ".")
+            git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "v1")
+            commit = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+            nested = ProjectSpec("demo", Path(tmp) / "src", (RepoPin("repo", commit, "group/app"),), "repo/group/app")
+            flat = ProjectSpec("demo", Path(tmp) / "src", (RepoPin("repo", commit, "group/app", True),), "repo")
+            self.assertNotEqual(nested.digest(), flat.digest())
+            root = ensure_snapshot(flat, Path(tmp) / "snapshots")
+            self.assertEqual((root / "main.py").read_text(encoding="utf-8"), "print(1)")
+            self.assertFalse((root / "group").exists())
+            self.assertFalse((root / "other.txt").exists())
+
 
 class PresentationTests(unittest.TestCase):
     def test_well_formed_answer_has_no_issues(self):

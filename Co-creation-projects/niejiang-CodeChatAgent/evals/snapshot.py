@@ -29,6 +29,9 @@ class RepoPin:
     path: str
     commit: str
     include: str | None = None  # 只导出仓库中的这个子目录（如大仓库里的某个项目）
+    # 为 True 时把 include 子目录的内容直接放在快照的 path 下，不保留它在原仓库中的上级目录。
+    # 否则快照路径会形如 .../项目名/evals/.snapshots/xxx/上级目录/项目名，模型会以为路径重复写错而“纠正”成真实项目。
+    flatten: bool = False
 
 
 @dataclass(frozen=True)
@@ -43,11 +46,14 @@ class ProjectSpec:
         source = Path(data["source"]).expanduser()
         if not source.is_absolute():
             source = (base / source).resolve()
-        repos = tuple(RepoPin(str(r["path"]), str(r["commit"]), r.get("include")) for r in data["repos"])
+        repos = tuple(RepoPin(str(r["path"]), str(r["commit"]), r.get("include"), bool(r.get("flatten", False)))
+                      for r in data["repos"])
         return cls(data["name"], source, repos, data.get("root", "."))
 
     def digest(self) -> str:
-        payload = json.dumps([[r.path, r.commit, r.include] for r in self.repos], sort_keys=True)
+        # flatten 只在开启时计入，已有快照的目录名保持不变。
+        payload = json.dumps([[r.path, r.commit, r.include] + (["flatten"] if r.flatten else []) for r in self.repos],
+                             sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:10]
 
 
@@ -66,9 +72,11 @@ def ensure_snapshot(spec: ProjectSpec, snapshots_dir: Path) -> Path:
         target.mkdir(parents=True, exist_ok=True)
         for pin in spec.repos:
             repo = (spec.source / pin.path).resolve()
-            args = ["archive", "--format=tar", pin.commit]
-            if pin.include:
-                args.append(pin.include)
+            if pin.include and pin.flatten:
+                # “提交:子目录”导出的是该子目录本身的内容，不带上级路径。
+                args = ["archive", "--format=tar", f"{pin.commit}:{pin.include}"]
+            else:
+                args = ["archive", "--format=tar", pin.commit] + ([pin.include] if pin.include else [])
             data = _git(repo, *args)
             destination = (target / pin.path).resolve()
             destination.mkdir(parents=True, exist_ok=True)

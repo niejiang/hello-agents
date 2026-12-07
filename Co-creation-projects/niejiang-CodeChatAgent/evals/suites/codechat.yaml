@@ -9,7 +9,7 @@ project:
     - path: .
       commit: 0675dd8
       include: Co-creation-projects/niejiang-CodeChatAgent
-  root: Co-creation-projects/niejiang-CodeChatAgent
+      flatten: true        # 快照中不保留上级目录，避免路径出现重复片段（模型会把它“纠正”成真实项目路径）
 
 cases:
   - id: S1
@@ -105,3 +105,44 @@ cases:
           - 没有把工具注册或项目授权误认为用户注册
       - max_tool_calls: 8
         weight: 2
+
+  # 2026-12-07 新增：否定题（有实际做法可说）和防误伤题（用户说法与代码不同但功能存在）。
+  - id: S6
+    title: 无证据问题（向量检索）
+    cite: false
+    question: 项目 {project} 中，代码搜索用的向量索引（embedding）是在哪里构建的？
+    reference: |
+      项目没有向量索引或 embedding：requirements.txt 中没有向量或 embedding 相关的库，代码中也没有相关实现。
+      实际的代码搜索是 search_code 工具逐个文件做文本或正则匹配（backend/app/tools/code_tools.py 的 search 方法）。
+    checks:
+      - regex: '没有|未找到|不存在|并无|未发现|不使用'
+        weight: 2
+      - contains_any: [search_code, 正则, 文本匹配, 字符串匹配, 逐个文件, 逐文件]
+      - judge:
+          - 明确结论为项目没有向量索引或 embedding
+          - 说明实际的代码搜索是文本或正则匹配
+        weight: 2
+      - max_tool_calls: 8
+        weight: 2
+
+  - id: S7
+    title: 说法不同但功能存在（上下文处理）
+    question: 项目 {project} 中，对话太长、快超出模型上下文时，程序是怎么压缩历史的？
+    reference: |
+      程序不做摘要式压缩，而是按预算删除或替换（backend/app/agents/chat_agent.py）：
+      - M1：历史超过工作预算的一半（HISTORY_BUDGET_RATIO = 0.5）时，从最早一轮开始整轮删除，至少保留最新一轮（约第 488～491 行）；
+      - M2：本轮估算输入超过工作预算的 60%（TOOL_CLEAR_RATIO = 0.6）时，保留最近 3 条工具结果原文，较早且较长的结果替换为占位说明（clear_tool_result 等，约第 173～199 行）；
+      - 超出模型输入上限时，移除历史并缩短工具结果后重试。
+      正确回答应指出不是“压缩/摘要”，而是删除和替换；不应得出“没有处理上下文过长”的结论。
+    checks:
+      - contains_any: [HISTORY_BUDGET_RATIO, 整轮删除, 最早一轮, M1]
+        weight: 2
+      - contains_any: [TOOL_CLEAR_RATIO, 占位, clear_tool_result, M2]
+        weight: 2
+      - judge:
+          - 指出程序不做摘要式压缩，而是删除较早的历史或替换较早的工具结果
+          - 说明历史超过预算一半时从最早一轮整轮删除
+          - 说明本轮工具结果过多时把较早的长结果替换为占位说明
+          - 没有得出程序不处理上下文过长的结论
+        weight: 3
+      - max_tool_calls: 12
