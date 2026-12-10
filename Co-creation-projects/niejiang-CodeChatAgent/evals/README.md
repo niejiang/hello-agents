@@ -31,6 +31,10 @@
 # 只跑部分题目，每题跑 3 次观察波动
 .venv/bin/python evals/run_eval.py evals/suites/local/private.yaml --only Q7,Q9 --repeat 3
 
+# 4 道题同时跑（判分也并发），默认 1 即串行；同一会话的多轮追问仍按顺序跑
+# 并发时单题耗时变长、缓存命中率可能略低，比较耗时和费用时两次运行的并发数要相同
+.venv/bin/python evals/run_eval.py evals/suites/local/private.yaml --repeat 3 --workers 4
+
 # 与某次运行对比（改动前后）
 .venv/bin/python evals/run_eval.py evals/suites/local/private.yaml --baseline evals/runs/private-xxx.json
 

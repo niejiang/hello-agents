@@ -6,6 +6,7 @@
     .venv/bin/python evals/run_eval.py SUITE --baseline evals/runs/xxx.json   # 与某次运行对比
     .venv/bin/python evals/run_eval.py SUITE --rescore evals/runs/xxx.json    # 只重新判分，不再调用被测模型
     .venv/bin/python evals/run_eval.py SUITE --heads                          # 查看各仓库当前提交，用于更新固定版本
+    .venv/bin/python evals/run_eval.py SUITE --repeat 3 --workers 4           # 4 道题同时跑
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ import os
 import statistics
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -110,6 +113,56 @@ def run_case(session: Any, question: str) -> dict[str, Any]:
     record["seconds"] = round(time.time() - start, 1)
     record.setdefault("answer", "")
     return record
+
+
+Unit = list[tuple[int, int, dict[str, Any]]]
+
+
+def plan_units(cases: list[dict[str, Any]], repeat: int) -> list[Unit]:
+    """把“第几次 × 题目”分成可并发的单位，每个单位是 (第几次, 题目序号, 题目) 的列表。
+
+    同一次运行中 session 相同的题（多轮追问）放在同一单位，按原顺序在同一个会话里提问；其他题各自一个单位。"""
+    units: list[Unit] = []
+    for attempt in range(1, repeat + 1):
+        groups: dict[str, Unit] = {}
+        for position, case in enumerate(cases):
+            key = case.get("session")
+            if not key:
+                units.append([(attempt, position, case)])
+                continue
+            if key not in groups:
+                groups[key] = []
+                units.append(groups[key])
+            groups[key].append((attempt, position, case))
+    return units
+
+
+def run_units(units: list[Unit], new_session: Callable[[], Any],
+              ask: Callable[[Any, dict[str, Any]], dict[str, Any]], workers: int = 1,
+              on_record: Callable[[dict[str, Any], list[dict[str, Any]]], None] | None = None) -> list[dict[str, Any]]:
+    """用 workers 个线程运行各单位；返回的记录按（第几次, 题目顺序）排列，与串行运行时一致。
+
+    每个单位使用独立的会话。on_record 在每题完成后调用（持锁，参数为本题记录和目前已完成的全部记录）。"""
+    done: list[tuple[int, int, dict[str, Any]]] = []
+    lock = threading.Lock()
+
+    def ordered() -> list[dict[str, Any]]:
+        return [record for _, _, record in sorted(done, key=lambda item: item[:2])]
+
+    def work(unit: Unit) -> None:
+        session = new_session()
+        for attempt, position, case in unit:
+            record = ask(session, case)
+            record.update(id=case["id"], title=case["title"], attempt=attempt)
+            with lock:
+                done.append((attempt, position, record))
+                if on_record:
+                    on_record(record, ordered())
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        # list() 取出结果：某个单位抛出异常时在这里重新抛出，不会被悄悄吞掉。
+        list(pool.map(work, units))
+    return ordered()
 
 
 def grade_record(case: dict[str, Any], record: dict[str, Any], index: FileIndex,
@@ -230,6 +283,8 @@ def main() -> None:
     parser.add_argument("--rescore", type=Path, default=None, help="对历史运行结果重新判分，不再提问")
     parser.add_argument("--extra-body", default=None,
                         help='本次运行覆盖被测模型的 LLM_EXTRA_BODY，用于对比实验，如 \'{"enable_thinking": true}\'')
+    parser.add_argument("--workers", type=int, default=1,
+                        help="同时运行的题数（判分也按此并发）；默认 1 即串行。同一会话的多轮追问始终按顺序在一个线程里跑")
     parser.add_argument("--heads", action="store_true", help="只显示各仓库当前提交")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
@@ -266,37 +321,35 @@ def main() -> None:
         meta = {"suite": suite["name"], "model": model, "extra_body": os.environ.get("LLM_EXTRA_BODY", ""),
                 "agent": agent_version(), "snapshot": spec.digest(),
                 "started": datetime.now().isoformat(timespec="seconds"), "repeat": args.repeat}
-        records = []
+        # 并发时单题耗时会变长，与串行运行的耗时不能直接比较，因此记下并发数。
+        meta["workers"] = args.workers
         # 每题跑完即写入进度文件：中途中断时已花费的结果不丢失，可用 --rescore 对它判分。
         partial = EVALS_DIR / "runs" / f"{suite['name']}-{datetime.now():%Y%m%d-%H%M%S}.partial.json"
         partial.parent.mkdir(exist_ok=True)
-        for attempt in range(1, args.repeat + 1):
-            sessions: dict[str, Any] = {}
-            for case in cases:
-                key = case.get("session")
-                session = sessions.get(key) if key else None
-                if session is None:
-                    # 授权清单只放在内存中，不影响本机网页端的已授权项目。
-                    session = CodeChatSession(authorized=AuthorizedProjects(None))
-                    # 评测时没有人确认访问：模型打开题目之外的路径（如把快照路径“纠正”成真实项目）时立即按未确认处理，
-                    # 不再等满 120 秒；模型需要自己改回题目中的路径，多出的调用照常计入。
-                    session.permissions.timeout = 0
-                    if key:
-                        sessions[key] = session
-                question = case["question"].format(project=root)
-                record = run_case(session, question)
-                record.update(id=case["id"], title=case["title"], attempt=attempt)
-                records.append(record)
-                partial.write_text(json.dumps({"meta": meta, "records": records}, ensure_ascii=False, indent=1),
-                                   encoding="utf-8")
-                print(f"{case['id']} 第 {attempt} 次：{record['seconds']} 秒，工具 {len(record['tools'])} 次"
-                      + (f"，错误 {record['error']}" if record.get("error") else ""), flush=True)
+
+        def new_session() -> Any:
+            # 授权清单只放在内存中，不影响本机网页端的已授权项目。
+            session = CodeChatSession(authorized=AuthorizedProjects(None))
+            # 评测时没有人确认访问：模型打开题目之外的路径（如把快照路径“纠正”成真实项目）时立即按未确认处理，
+            # 不再等满 120 秒；模型需要自己改回题目中的路径，多出的调用照常计入。
+            session.permissions.timeout = 0
+            return session
+
+        def saved(record: dict[str, Any], so_far: list[dict[str, Any]]) -> None:
+            partial.write_text(json.dumps({"meta": meta, "records": so_far}, ensure_ascii=False, indent=1),
+                               encoding="utf-8")
+            print(f"{record['id']} 第 {record['attempt']} 次：{record['seconds']} 秒，工具 {len(record['tools'])} 次"
+                  + (f"，错误 {record['error']}" if record.get("error") else ""), flush=True)
+
+        records = run_units(plan_units(cases, args.repeat), new_session,
+                            lambda session, case: run_case(session, case["question"].format(project=root)),
+                            args.workers, saved)
 
     meta.update(judge_model=judge_model, judge_env=judge_env.name if judge_env else None, graded=datetime.now().isoformat(timespec="seconds"))
     price = prices.get(meta["model"])
     by_id = {c["id"]: c for c in suite["cases"]}
-    for record in records:
-        grade_record(by_id[record["id"]], record, index, judge, price)
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        list(pool.map(lambda record: grade_record(by_id[record["id"]], record, index, judge, price), records))
 
     summary = summarize(records)
     runs_dir = EVALS_DIR / "runs"

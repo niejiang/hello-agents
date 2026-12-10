@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
 from graders import FileIndex, Transcript, extract_citations, grade_case, parse_judge  # noqa: E402
 from presentation import check_presentation, compare_pair, presentation_stats, render_issues  # noqa: E402
 from snapshot import ProjectSpec, RepoPin, ensure_snapshot  # noqa: E402
+from run_eval import plan_units, run_units  # noqa: E402
 
 
 def transcript(answer: str, tools: int = 0, first: str = "open_project") -> Transcript:
@@ -188,3 +189,43 @@ class PresentationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConcurrentRunTests(unittest.TestCase):
+    CASES = [{"id": "A", "title": "a"}, {"id": "B", "title": "b", "session": "s"},
+             {"id": "C", "title": "c"}, {"id": "D", "title": "d", "session": "s"}]
+
+    def test_plan_keeps_session_cases_together_in_order(self):
+        units = plan_units(self.CASES, 2)
+        ids = [[(attempt, case["id"]) for attempt, _, case in unit] for unit in units]
+        self.assertEqual(ids, [[(1, "A")], [(1, "B"), (1, "D")], [(1, "C")],
+                               [(2, "A")], [(2, "B"), (2, "D")], [(2, "C")]])
+
+    def test_concurrent_run_matches_serial_order_and_shares_session(self):
+        import itertools
+        import random
+        import threading
+        import time
+        counter = itertools.count()
+        lock = threading.Lock()
+
+        def new_session():
+            with lock:
+                return {"id": next(counter), "asked": []}
+
+        def ask(session, case):
+            time.sleep(random.uniform(0, 0.02))
+            session["asked"].append(case["id"])
+            return {"session": session["id"], "history": list(session["asked"])}
+
+        seen = []
+        records = run_units(plan_units(self.CASES, 3), new_session, ask, workers=4,
+                            on_record=lambda record, so_far: seen.append(len(so_far)))
+        self.assertEqual([(r["attempt"], r["id"]) for r in records],
+                         [(a, c) for a in (1, 2, 3) for c in "ABCD"])
+        self.assertEqual(seen, list(range(1, 13)))
+        for attempt in (1, 2, 3):
+            b, d = [r for r in records if r["attempt"] == attempt and r["id"] in "BD"]
+            self.assertEqual(b["session"], d["session"])
+            self.assertEqual(d["history"], ["B", "D"])
+        self.assertEqual(len({r["session"] for r in records}), 9)
