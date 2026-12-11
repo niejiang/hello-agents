@@ -146,3 +146,74 @@ cases:
           - 没有得出程序不处理上下文过长的结论
         weight: 3
       - max_tool_calls: 12
+
+  # 2026-12-10 留出题：提示词定稿（L5j）之后才写，用来检验规则能否推广到没见过的同类问题，不据此回改提示词。
+  - id: H1
+    title: 留出题·无证据问题（接口限流）
+    cite: false
+    question: 项目 {project} 中，后端接口的限流（比如同一用户每分钟最多请求几次）是怎么做的？
+    reference: |
+      项目没有接口限流：requirements.txt 中没有限流相关的库，后端接口上也没有限流中间件或装饰器。
+      名字相近但不是限流的内容：唯一的中间件是 TrustedHostMiddleware，只允许本机访问（backend/app/api/web.py:21）；
+      每个问题的工具调用轮数上限是限制模型调用工具的次数，也不是接口限流。正确回答应一句话带过这些，不应把它们说成限流。
+    checks:
+      - regex: '没有|未找到|不存在|并无|未发现|未实现'
+        weight: 2
+      - judge:
+          - 明确结论为项目中没有接口限流
+          - 没有把 TrustedHostMiddleware 或工具调用轮数上限说成接口限流
+        weight: 2
+      - max_tool_calls: 8
+        weight: 2
+
+  - id: H2
+    title: 留出题·无证据问题（上传附件）
+    cite: false
+    question: 项目 {project} 中，用户上传代码压缩包或附件让模型分析，这个上传接口在哪里？
+    reference: |
+      项目没有上传接口：后端没有 UploadFile、multipart 之类的文件上传接口，前端也没有上传组件。
+      实际做法是用户给出本机项目路径，经 open_project 授权后，由代码工具直接读取本地文件。
+    checks:
+      - regex: '没有|未找到|不存在|并无|未发现|不支持'
+        weight: 2
+      - contains_any: [open_project, 本地路径, 本机路径, 项目路径, 授权]
+      - judge:
+          - 明确结论为项目中没有文件或附件上传接口
+          - 说明实际是通过打开本机项目路径来读取代码
+        weight: 2
+      - max_tool_calls: 8
+        weight: 2
+
+  - id: H3
+    title: 留出题·说法不同但功能存在（对话自动命名）
+    question: 项目 {project} 中，新对话在侧边栏显示的名字是怎么自动起的？
+    reference: |
+      代码里叫标题（title）。backend/app/services/titles.py 用 LLM_TITLE_MODEL_ID 配置的模型根据第一个问题生成标题，
+      chat_service.py 的 _start_title 在后台线程中调用（约第 174～197 行），生成后保存为对话标题；
+      未配置标题模型或生成失败时，沿用截断后的问题作为标题。用户也可以手动重命名（PATCH /api/sessions/{id}）。
+    checks:
+      - contains_any: [titles.py, _start_title, create_title_generator, LLM_TITLE_MODEL_ID]
+        weight: 2
+      - judge:
+          - 说明标题由模型根据第一个问题生成
+          - 说明未配置标题模型或生成失败时用截断的问题作为标题
+          - 没有得出项目中没有自动命名的结论
+        weight: 3
+      - max_tool_calls: 10
+
+  - id: H4
+    title: 留出题·说法不同但功能存在（中途停止回答）
+    question: 项目 {project} 中，回答到一半我想打断它，后端是怎么让模型停下来的？
+    reference: |
+      代码里叫 stop。前端调用 POST /api/sessions/{id}/stop（backend/app/api/web.py:145），
+      会话的 stop() 设置停止标记（chat_service.py），智能体循环通过 should_stop 检查到后，
+      用 abort_stream 关闭正在进行的模型流式输出（backend/app/agents/chat_agent.py:144），并发出 stopped 事件。
+    checks:
+      - contains_any: [abort_stream, should_stop, /stop, stop_message]
+        weight: 2
+      - judge:
+          - 说明前端通过停止接口通知后端
+          - 说明后端设置停止标记，智能体循环检查到后关闭模型的流式输出
+          - 没有得出项目中没有中途停止功能的结论
+        weight: 3
+      - max_tool_calls: 10
