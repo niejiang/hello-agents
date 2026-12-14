@@ -695,4 +695,34 @@ def create_code_registry(projects: "ProjectSet") -> ToolRegistry:
                          "offset": {"minimum": 1}, "limit": {"minimum": 1}},
         )
     )
+    registry.register_tool(
+        CodeTool(
+            name="remember",
+            description=(
+                "把一条项目知识记到已打开项目的项目说明中，以后每次打开该项目都会带上。"
+                "只在用户明确要求记住时调用，不要主动记。一条只写一件事，用一句话写清。"
+            ),
+            parameters=[
+                project_parameter(),
+                ToolParameter(name="text", type="string", description="要记住的内容，一句话"),
+                ToolParameter(name="source", type="string",
+                              description="code：已查代码核实；user：代码里无法核实的业务知识，按用户原话记"),
+            ],
+            operation=projects.tool_remember,
+            constraints={"project": {"maxLength": 200}, "text": {"minLength": 1, "maxLength": 300},
+                         "source": {"enum": ["code", "user"]}},
+        )
+    )
+    registry.register_tool(
+        CodeTool(
+            name="forget",
+            description="删除项目说明中“记住的内容”的某一条。只在用户明确要求忘掉或删除时调用。",
+            parameters=[
+                project_parameter(),
+                ToolParameter(name="number", type="integer", description="要删除的条目序号"),
+            ],
+            operation=projects.tool_forget,
+            constraints={"project": {"maxLength": 200}, "number": {"minimum": 1}},
+        )
+    )
     return registry

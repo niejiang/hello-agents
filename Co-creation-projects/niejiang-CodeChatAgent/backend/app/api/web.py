@@ -154,14 +154,25 @@ class ProjectPathRequest(BaseModel):
 
 @app.get('/api/projects')
 def list_authorized_projects():
-    """已授权项目清单，从最近授权开始。"""
-    return {'projects': [profile.to_dict() for profile in chat_service.authorized_store.list()]}
+    """已授权项目清单，从最近授权开始，附带用户要求记住的内容。"""
+    store = chat_service.authorized_store
+    return {'projects': [{**profile.to_dict(), 'memories': store.memories(profile.path)} for profile in store.list()]}
 
 
 @app.post('/api/projects/revoke', status_code=204)
 def revoke_project(body: ProjectPathRequest):
     """撤销授权；正在使用该项目的会话随即失去访问权限。不存在时同样视为成功。"""
     chat_service.authorized_store.remove(body.path)
+
+
+class ForgetMemoryRequest(ProjectPathRequest):
+    number: int = Field(ge=1)
+
+
+@app.post('/api/projects/memories/forget', status_code=204)
+def forget_project_memory(body: ForgetMemoryRequest):
+    """删除某个项目记住的一条内容（序号从 1 开始）；序号已不存在时同样视为成功。"""
+    chat_service.authorized_store.forget(body.path, body.number)
 
 
 @app.get('/api/sessions/{session_id}/projects')

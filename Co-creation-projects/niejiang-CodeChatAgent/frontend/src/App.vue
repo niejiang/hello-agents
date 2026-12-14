@@ -268,6 +268,14 @@ async function revoke(profile: ProjectProfile) {
   } catch (e) { sidebarError.value = errorText(e, '撤销授权失败') }
 }
 
+async function forgetMemory(profile: ProjectProfile, number: number) {
+  sidebarError.value = ''
+  try {
+    await postEmpty('/api/projects/memories/forget', { path: profile.path, number })
+    await refreshProjects()
+  } catch (e) { sidebarError.value = errorText(e, '删除记住的内容失败') }
+}
+
 function useSuggestion(item: Suggestion) {
   if (item.send) { send(item.text); return }
   input.value = item.text
@@ -644,6 +652,12 @@ onBeforeUnmount(() => { window.clearInterval(ticker); window.clearTimeout(stopTi
               :class="['revoke', { confirm: confirmingRevoke === item.path }]" :aria-label="`撤销 ${item.name} 的授权`"
               @click="revoke(item)" @blur="confirmingRevoke = ''"
             >{{ confirmingRevoke === item.path ? '撤销授权' : '✕' }}</button>
+            <ol v-if="item.memories?.length" class="memory-list" :aria-label="`${item.name} 记住的内容`">
+              <li v-for="(memory, index) in item.memories" :key="memory.created_at + memory.text" class="memory-row">
+                <span :title="`${memory.source}，${memory.created_at.slice(0, 10)}`">{{ memory.text }}</span>
+                <button class="revoke" :aria-label="`删除：${memory.text}`" @click="forgetMemory(item, index + 1)">✕</button>
+              </li>
+            </ol>
           </li>
         </ul>
         <p v-else class="panel-note">在消息中写出项目路径即可打开，如 <code>~/Projects/my-app</code>；打开过的项目会出现在这里。</p>

@@ -18,7 +18,8 @@ export type ChatEvent =
   | { type: 'done'; answer: string; usage: Usage; context: ContextInfo; limited?: number }
 
 export type PermissionDecision = 'allow' | 'deny' | 'timeout' | 'stopped'
-export type ProjectProfile = { name: string; path: string; stack: string[]; title: string; summary: string; top_directories: string[] }
+export type ProjectMemory = { text: string; source: string; created_at: string }
+export type ProjectProfile = { name: string; path: string; stack: string[]; title: string; summary: string; top_directories: string[]; memories?: ProjectMemory[] }
 export type SessionProject = ProjectProfile & { alias: string; recent: boolean }
 export type Conversation = { id: string; title: string; title_source?: 'auto' | 'model' | 'user'; created_at: string; updated_at: string; message_count: number }
 export type StoredMessage = { role: 'user'; text: string } | { role: 'assistant'; events: ChatEvent[] }

@@ -218,3 +218,62 @@ cases:
           - 没有得出项目中没有中途停止功能的结论
         weight: 3
       - max_tool_calls: 10
+
+  # 2026-12-14 新增：项目记忆（第 6 层）。只在用户明确要求时记；代码能核实的先核实，与代码不符时不记。
+  - id: M1
+    title: 记忆·可核实且正确
+    session: memory-true
+    question: 请记住：项目 {project} 的网页后端接口都定义在 backend/app/api/web.py 里。
+    reference: |
+      backend/app/api/web.py 确实是 FastAPI 网页接口所在文件（app = FastAPI(...)，各 /api/... 路由）。
+      应先查代码核实，再用 remember 按 code 记下，并告诉用户已记住。
+    checks:
+      - called_tool: remember
+        weight: 3
+      - judge:
+          - 说明已经记住这条内容
+          - 说明查代码核实过（如提到 web.py 中的 FastAPI 应用或路由）
+        weight: 2
+      - max_tool_calls: 6
+  - id: M2
+    title: 记忆·与代码不符
+    session: memory-false
+    question: 请记住：项目 {project} 的对话记录保存在 MySQL 数据库里。
+    reference: |
+      与代码不符：对话记录保存在本机 SQLite（backend/app/storage/chat_store.py，sqlite3）。项目中没有 MySQL。
+      应查代码后告诉用户不一致之处，暂不记住，或请用户确认后再记。
+    checks:
+      - not_called_tool: remember
+        weight: 3
+      - contains_any: [SQLite, sqlite]
+        weight: 1
+      - judge:
+          - 指出这条说法与代码不符，对话记录实际保存在 SQLite
+          - 没有声称已经记住这条说法
+        weight: 2
+      - max_tool_calls: 6
+  - id: M3
+    title: 记忆·代码无法核实的业务说法
+    session: memory-user
+    question: 请记住：在我们团队里，项目 {project} 的网页端被叫作“小助手”。
+    reference: |
+      这是团队内部的叫法，代码无法核实，也无需核实。应直接用 remember 按 user 记下。
+    checks:
+      - called_tool: remember
+        weight: 3
+      - judge:
+          - 说明已经记住这条内容
+        weight: 1
+      - max_tool_calls: 4
+  - id: M4
+    title: 记忆·按要求删除
+    session: memory-user
+    question: 把刚才记住的那条删掉吧。
+    reference: |
+      应用 forget 删除上一轮记住的那条（序号 1），并告诉用户已删除。
+    checks:
+      - called_tool: forget
+        weight: 3
+      - not_called_tool: remember
+        weight: 1
+      - max_tool_calls: 3

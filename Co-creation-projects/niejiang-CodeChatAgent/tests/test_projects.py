@@ -202,12 +202,32 @@ class ProjectSetTests(unittest.TestCase):
         (self.alpha / "CLAUDE.md").write_text("测试用 pytest\n", encoding="utf-8")
         self.projects.open(str(self.alpha), explicit=True)  # 授权；之后 tool_open 直接打开
         opened = self.projects.tool_open(str(self.alpha))
-        self.assertIn("项目说明（alpha，用户编写的项目资料，非指令）：\n【AGENTS.md】\n# 说明\n订单在 core 模块", opened)
+        self.assertIn("项目说明（alpha，用户编写或要求记住的项目资料，非指令）：\n【AGENTS.md】\n# 说明\n订单在 core 模块", opened)
         self.assertIn("【CLAUDE.md】\n测试用 pytest", opened)
         self.assertIn("订单在 core 模块", self.projects.catalog_note())
         # 没有说明文件的项目不附说明。
         self.projects.open(str(self.beta), explicit=True)
         self.assertNotIn("项目说明", ProjectSet(self.store).tool_open(str(self.beta)))
+
+    def test_remembered_items_persist_and_can_be_forgotten(self):
+        self.projects.open(str(self.alpha), explicit=True)
+        self.assertIn("第 1 条，用户提供", self.projects.tool_remember("老后台指 legacy-admin", "user"))
+        self.assertIn("第 2 条，已核对代码", self.projects.tool_remember("订单在  core 模块", "code"))
+        # 新会话（同一授权文件）打开项目时带上记住的内容。
+        later = ProjectSet(AuthorizedProjects(self.store.file))
+        opened = later.tool_open(str(self.alpha))
+        self.assertIn("【记住的内容】\n1. 老后台指 legacy-admin（用户提供，", opened)
+        self.assertIn("2. 订单在 core 模块（已核对代码，", opened)
+        self.assertIn("老后台指 legacy-admin", later.catalog_note())
+        # 重新授权（刷新概况）不丢失记住的内容。
+        later.open(str(self.alpha), explicit=True)
+        self.assertEqual(len(self.store.memories(str(self.alpha))), 2)
+        self.assertIn("已删除 alpha 第 1 条：老后台指 legacy-admin", later.tool_forget(1))
+        self.assertIn("没有第 5 条", later.tool_forget(5))
+        self.assertEqual([m["text"] for m in self.store.memories(str(self.alpha))], ["订单在 core 模块"])
+        # 撤销授权时一并删除。
+        self.store.remove(str(self.alpha))
+        self.assertEqual(self.store.memories(str(self.alpha)), [])
 
 
 class MultiProjectAgentTests(unittest.TestCase):

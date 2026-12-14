@@ -177,6 +177,10 @@ def describe_call(name: str, arguments: dict[str, Any], default_project: str | N
         return f"{where}查找了文件 {arguments.get('pattern', '')}{scope}"
     if name == "list_files":
         return f"{where}列出了 {arguments.get('path') or '.'}"
+    if name == "remember":
+        return f"{where}记住了“{arguments.get('text', '')}”"
+    if name == "forget":
+        return f"{where}删除了第 {arguments.get('number', '?')} 条记住的内容"
     return f"调用了 {name}"
 
 
@@ -792,6 +796,10 @@ open_project 优先使用用户消息中写出的路径或已授权项目。其�
 7. 打开项目时若附有项目说明（AGENTS.md、CLAUDE.md），用它确定去哪里找；结论仍以代码为准并引用代码位置，说明与代码不一致时以代码为准，并在回答中指出。
 工具调用次数有限，收到“还剩 N 次”的提示后应尽快收尾。
 打开多个项目时，list_files、Read 必须用 project 参数指定项目；Grep、Glob 省略 project 会在全部已打开项目中查找。相互独立的查询可以在同一轮中同时调用多个工具，例如比较两个项目时对两边同时搜索。
+
+【项目记忆】只在用户明确要求时增删，不要主动记：
+- 用户要求记住某条项目知识时，涉及代码事实的（用了什么技术、文件在哪、功能怎么实现）先查代码：相符再用 remember 按 code 记；查到矛盾或查不到，都算不相符，要告诉用户代码实际怎么做，暂不记，用户坚持再记。只有术语含义、团队叫法、模块的历史和取舍这类代码里本来就看不出的内容，才直接按 user 记。
+- 用户要求忘掉时，按项目说明中“记住的内容”的序号用 forget 删除。
 
 【回答】
 1. 先给结论：开头一两句直接回答问题，结论要明确，不用“可能”“似乎”之类的含糊说法；确实无法确定时，说明还缺什么证据。流程、调用链、架构类问题，在开头用一行箭头图给出全貌，再分段展开；定位类问题开头直接给出文件和行号，不展开调用链，除非用户问到。

@@ -11,6 +11,7 @@
 - citations_valid：回答中引用的“路径:行号”在快照中真实存在、行号不超过文件总行数
 - max_tool_calls：工具调用次数不超过上限（超过上限、不到两倍得 0.5）
 - first_tool：第一个工具调用必须是指定工具（例如先 open_project）
+- called_tool / not_called_tool：本题调用过 / 没有调用过指定工具（例如 remember）
 模型判分的检查项：
 - judge：给出若干评分要点，由判分模型逐条给出 0 / 0.5 / 1
 """
@@ -181,6 +182,11 @@ def grade_code_check(check: dict[str, Any], transcript: Transcript, index: FileI
         first = transcript.tools[0]["name"] if transcript.tools else None
         ok = first is None or first == value
         return CheckResult(kind, float(ok), weight, f"第一个工具：{first}")
+    if kind in ("called_tool", "not_called_tool"):
+        # 例如 called_tool: remember（用户要求记住时应调用）、not_called_tool: remember（不应主动记）。
+        count = sum(1 for tool in transcript.tools if tool["name"] == value)
+        ok = count > 0 if kind == "called_tool" else count == 0
+        return CheckResult(kind, float(ok), weight, f"调用 {value} {count} 次")
     if kind == "citations_valid":
         if index is None:
             return CheckResult(kind, 1.0, weight, "未提供快照，跳过")

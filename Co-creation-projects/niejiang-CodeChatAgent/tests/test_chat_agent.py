@@ -140,7 +140,7 @@ class ChatAgentTests(unittest.TestCase):
         self.assertTrue(request["stream"])
         self.assertEqual(request["stream_options"], {"include_usage": True})
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in request["tools"]}
-        self.assertEqual(set(schemas), {"open_project", "list_files", "Grep", "Glob", "Read"})
+        self.assertEqual(set(schemas), {"open_project", "list_files", "Grep", "Glob", "Read", "remember", "forget"})
         self.assertTrue(all(schema["additionalProperties"] is False for schema in schemas.values()))
         self.assertEqual(schemas["Read"]["properties"]["offset"]["minimum"], 1)
         self.assertEqual(schemas["Grep"]["properties"]["output_mode"]["enum"], ["files_with_matches", "content", "count"])
@@ -506,7 +506,7 @@ class ChatAgentTests(unittest.TestCase):
         """未打开项目时工具集不变，文件工具提示先打开项目；用户消息不附加空的项目清单。"""
         with patch.dict("os.environ", ENV):
             agent = create_chat_agent(None)
-        self.assertEqual(len(agent._build_tool_schemas()), 5)
+        self.assertEqual(len(agent._build_tool_schemas()), 7)
         agent.llm._client = self.agent.llm._client
         completions = FakeCompletions([tool_round(("c1", "Read", json.dumps({"file_path": "a.py"}))), [chunk("请提供路径")]])
         agent.llm._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
