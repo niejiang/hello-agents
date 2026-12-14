@@ -1,4 +1,8 @@
-"""打开项目时生成概况：技术栈、README 简介和顶层目录，只读取少量文件，不调用模型。"""
+"""打开项目时生成概况：技术栈、README 简介、顶层目录、依赖声明和入口文件，只读取少量文件，不调用模型。
+
+依赖声明和入口文件直接告诉模型“该先读哪几个文件”。问“项目里有没有某功能”时，
+模型可以直接读这些必然痕迹，不必一层层列目录、猜路径。
+"""
 
 import json
 import os
@@ -13,6 +17,24 @@ MAX_SUBDIRECTORIES = 30
 MAX_TOP_DIRECTORIES = 12
 MAX_MARKER_BYTES = 256 * 1024
 MAX_SUMMARY_CHARS = 200
+MAX_LISTED_FILES = 20
+MAX_SCANNED_FILES = 20000
+MAX_SCAN_DEPTH = 10
+
+# 各技术栈声明依赖的文件。
+MANIFEST_NAMES = frozenset({
+    "package.json", "pyproject.toml", "requirements.txt", "setup.py", "pom.xml",
+    "build.gradle", "build.gradle.kts", "go.mod", "Cargo.toml",
+})
+# 按文件名约定识别的入口文件。
+ENTRY_NAMES = frozenset({
+    "main.py", "app.py", "manage.py", "wsgi.py", "asgi.py", "main.go",
+    "main.ts", "main.js", "main.tsx", "main.jsx",
+})
+ENTRY_SUFFIXES = ("Application.java", "Application.kt")  # Spring Boot 启动类的命名约定
+# Python 文件中出现这些写法，说明它创建了 Web 应用（入口不一定叫 main.py）。
+PYTHON_APP_MARKERS = ("FastAPI(", "Flask(")
+TEST_DIRECTORIES = frozenset({"test", "tests", "__tests__", "testing"})
 
 # 依赖名 → 展示名。依赖列表中出现即视为使用了该框架。
 NODE_FRAMEWORKS = {
@@ -34,6 +56,8 @@ class ProjectProfile:
     title: str = ""
     summary: str = ""
     top_directories: list[str] = field(default_factory=list)
+    manifests: list[str] = field(default_factory=list)  # 依赖声明文件，项目内相对路径
+    entries: list[str] = field(default_factory=list)  # 入口文件，项目内相对路径
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -45,6 +69,8 @@ class ProjectProfile:
             stack=[str(item) for item in data.get("stack") or []],
             title=str(data.get("title", "")), summary=str(data.get("summary", "")),
             top_directories=[str(item) for item in data.get("top_directories") or []],
+            manifests=[str(item) for item in data.get("manifests") or []],
+            entries=[str(item) for item in data.get("entries") or []],
         )
 
     def stack_text(self) -> str:
@@ -153,9 +179,55 @@ def top_directories(root: Path) -> list[str]:
     return names[:MAX_TOP_DIRECTORIES]
 
 
+def is_entry(path: Path) -> bool:
+    if path.name in ENTRY_NAMES or path.name.endswith(ENTRY_SUFFIXES):
+        return True
+    return path.suffix == ".py" and any(marker in read_text(path) for marker in PYTHON_APP_MARKERS)
+
+
+def key_files(root: Path) -> tuple[list[str], list[str]]:
+    """找出依赖声明文件和入口文件（项目内相对路径）。
+
+    跳过依赖、构建产物、隐藏目录和测试目录；扫描的文件数和深度都有上限，大项目也能很快完成。
+    结果按目录层级从浅到深排列后截取，避免深处的第三方组件挤掉各模块自己的依赖声明。
+    """
+    manifests: list[str] = []
+    entries: list[str] = []
+    scanned = 0
+    for current, directories, files in os.walk(root):
+        depth = len(Path(current).relative_to(root).parts)
+        directories[:] = sorted(
+            name for name in directories
+            if depth < MAX_SCAN_DEPTH and not name.startswith(".") and not is_skipped_name(name)
+            and name.lower() not in TEST_DIRECTORIES
+            and not name.endswith("_modules")  # node_modules、uni_modules 等第三方组件目录
+        )
+        for name in sorted(files):
+            scanned += 1
+            if scanned > MAX_SCANNED_FILES:
+                break
+            if is_blocked_name(name):
+                continue
+            path = Path(current) / name
+            relative = path.relative_to(root).as_posix()
+            if name in MANIFEST_NAMES:
+                manifests.append(relative)
+            elif is_entry(path):
+                entries.append(relative)
+        if scanned > MAX_SCANNED_FILES:
+            break
+
+    def shallow_first(paths: list[str]) -> list[str]:
+        return sorted(paths, key=lambda item: (item.count("/"), item))[:MAX_LISTED_FILES]
+
+    return shallow_first(manifests), shallow_first(entries)
+
+
 def detect_profile(root: Path, name: str | None = None) -> ProjectProfile:
     title, summary = read_readme(root)
+    manifests, entries = key_files(root)
     return ProjectProfile(
         name=name or root.name, path=str(root), stack=detect_stack(root),
         title=title, summary=summary, top_directories=top_directories(root),
+        manifests=manifests, entries=entries,
     )

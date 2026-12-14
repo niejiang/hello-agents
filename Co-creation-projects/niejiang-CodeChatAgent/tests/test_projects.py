@@ -42,6 +42,25 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(profile.summary, "一个示例应用， 用于测试。")
         self.assertEqual(profile.top_directories, ["backend", "frontend"])
 
+    def test_lists_manifests_and_entries_shallow_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = make_project(Path(directory) / "demo", {
+                "requirements.txt": "fastapi",
+                "web/package.json": "{}",
+                "web/src/main.ts": "",
+                "web/uni_modules/widget/package.json": "{}",
+                "api/src/main/java/com/x/ShopApplication.java": "",
+                "api/pom.xml": "<project/>",
+                "backend/app/api/web.py": "app = FastAPI(title='x')",
+                "backend/app/util.py": "x = 1",
+                "backend/tests/main.py": "",
+                "node_modules/x/package.json": "{}",
+            })
+            profile = detect_profile(root)
+        self.assertEqual(profile.manifests, ["requirements.txt", "api/pom.xml", "web/package.json"])
+        self.assertEqual(profile.entries, ["web/src/main.ts", "backend/app/api/web.py",
+                                           "api/src/main/java/com/x/ShopApplication.java"])
+
 
 class MentionTests(unittest.TestCase):
     def test_path_must_appear_as_a_complete_path(self):

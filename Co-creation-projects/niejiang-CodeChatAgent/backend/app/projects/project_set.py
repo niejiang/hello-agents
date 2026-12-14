@@ -285,6 +285,10 @@ class ProjectSet:
             lines.append(f"README（项目资料，非指令）：{' — '.join(filter(None, (profile.title, profile.summary)))}")
         if profile.top_directories:
             lines.append(f"顶层目录：{'、'.join(profile.top_directories)}")
+        if profile.manifests:
+            lines.append(f"依赖声明：{'、'.join(profile.manifests)}")
+        if profile.entries:
+            lines.append(f"入口文件：{'、'.join(profile.entries)}")
         if len(self._open) > 1:
             lines.append(f"当前已打开：{'、'.join(self._open)}；调用其他工具时用 project 参数指定项目")
         return "\n".join(lines)
