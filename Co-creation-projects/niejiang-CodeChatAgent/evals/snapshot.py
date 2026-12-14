@@ -8,6 +8,10 @@
 - 内容只由“仓库 + 提交”决定，与工作区是否有未提交修改、是否新增日志或依赖缓存无关；
 - 只包含已跟踪文件，不包含 node_modules、target、日志等，评测更稳定；
 - 目录名带配置的哈希，换了提交就会导出新快照，旧快照保留，便于对比。
+
+快照放在被评测项目之外（默认 ~/.cache/codechat-evals/），且最后一级目录用项目原来的名字，
+形如 ~/.cache/codechat-evals/07b2a76ef8/niejiang-CodeChatAgent。若放在项目内部，
+模型看到“真实项目/evals/.snapshots/xxx”这样的路径，会认为题目路径写错，退回上级去打开真实项目。
 """
 
 from __future__ import annotations
@@ -20,6 +24,8 @@ import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+SNAPSHOTS_DIR = Path.home() / ".cache" / "codechat-evals"
 
 
 @dataclass(frozen=True)
@@ -56,6 +62,12 @@ class ProjectSpec:
                              sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:10]
 
+    def dirname(self) -> str:
+        """快照中项目目录的名字：沿用原项目的目录名，让路径看起来就是一个普通项目。"""
+        if len(self.repos) == 1 and self.repos[0].include and self.repos[0].flatten:
+            return Path(self.repos[0].include).name
+        return self.source.name
+
 
 def _git(repo: Path, *args: str) -> bytes:
     result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
@@ -64,10 +76,11 @@ def _git(repo: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def ensure_snapshot(spec: ProjectSpec, snapshots_dir: Path) -> Path:
+def ensure_snapshot(spec: ProjectSpec, snapshots_dir: Path = SNAPSHOTS_DIR) -> Path:
     """导出快照（已存在则直接复用），返回被分析项目的根目录。"""
-    target = snapshots_dir / f"{spec.name}-{spec.digest()}"
-    done_marker = target / ".snapshot-complete"
+    target = snapshots_dir / spec.digest() / spec.dirname()
+    # 完成标记放在项目目录之外，不会出现在模型看到的文件列表里。
+    done_marker = target.parent / ".snapshot-complete"
     if not done_marker.exists():
         target.mkdir(parents=True, exist_ok=True)
         for pin in spec.repos:

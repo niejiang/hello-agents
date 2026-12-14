@@ -16,7 +16,6 @@
 | `prices.yaml` | 各模型价格，用于估算费用 | 是 |
 | `suites/codechat.yaml` | 公开评测集：分析本项目自身（固定在提交 0675dd8） | 是 |
 | `suites/local/` | 私有评测集（如公司项目），含业务代码信息 | **否**（已忽略） |
-| `.snapshots/` | 导出的项目快照 | 否 |
 | `runs/` | 每次运行的完整记录（回答、工具调用、用量、判分明细） | 否 |
 
 ## 用法
@@ -93,6 +92,10 @@
 只导出大仓库中的某个子目录时（`include`），建议同时设 `flatten: true`，把子目录内容直接放在快照根目录下。
 否则快照路径会形如 `…/niejiang-CodeChatAgent/evals/.snapshots/codechat-xxx/Co-creation-projects/niejiang-CodeChatAgent`，
 同一段路径出现两次，模型会以为题目里的路径写重复了，把它“纠正”成真实项目路径，从而打开错误的目录。
+
+快照导出到被评测项目之外的 `~/.cache/codechat-evals/<配置哈希>/<项目目录名>`，不放在本项目里。
+早先放在 `evals/.snapshots/` 下时，题目里的路径是“真实项目/evals/.snapshots/xxx”，
+模型会认为路径写错，退回上级打开真实项目，因未经授权而等待确认超时，这道题几乎不得分。
 
 ## 注意事项
 

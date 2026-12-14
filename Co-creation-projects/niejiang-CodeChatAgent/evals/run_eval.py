@@ -295,7 +295,7 @@ def main() -> None:
         print(json.dumps(current_heads(spec.source, [r.path for r in spec.repos]), ensure_ascii=False, indent=1))
         return
 
-    root = ensure_snapshot(spec, EVALS_DIR / ".snapshots")
+    root = ensure_snapshot(spec)
     index = FileIndex(root)
     cases = [c for c in suite["cases"] if not args.only or c["id"] in args.only.split(",")]
     # 判分标准应固定，不随被测 agent 的配置（如是否开启思考）变化，因此默认使用单独的判分配置。
