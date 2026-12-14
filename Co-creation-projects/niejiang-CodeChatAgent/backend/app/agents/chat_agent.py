@@ -297,6 +297,24 @@ def duplicate_note(record: ToolRecord) -> str:
             "见那次调用的返回。请换用不同的关键词、范围或文件；如果已有结果足以回答，请直接作答。]")
 
 
+CACHE_MARKER = {"type": "ephemeral"}
+
+
+def with_cache_markers(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """显式缓存：在系统提示和最后一条消息上加 cache_control 标记（返回副本，不改动原消息）。
+
+    系统提示（含工具定义）在各会话间相同；最后一条消息上的标记让下一次请求命中本次的全部输入，
+    同一轮中每次请求都命中并刷新上一次的缓存。
+    """
+    marked = list(messages)
+    for index in sorted({0, len(marked) - 1}):
+        message = marked[index]
+        content = message.get("content")
+        if isinstance(content, str) and content:
+            marked[index] = {**message, "content": [{"type": "text", "text": content, "cache_control": CACHE_MARKER}]}
+    return marked
+
+
 def clear_old_tool_results(messages: list[dict[str, Any]], records: list[ToolRecord],
                            keep: int = KEEP_RECENT_TOOL_RESULTS) -> int:
     """M2：保留最近 keep 条工具结果原文，较早且较长的结果替换为占位说明。"""
@@ -314,7 +332,8 @@ class CodeChatAgent(FunctionCallAgent):
 
     def __init__(self, *args: Any, context_budget: ContextBudget, projects: ProjectSet,
                  permissions: PermissionBroker | None = None, extra_body: dict[str, Any] | None = None,
-                 max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS, **kwargs: Any) -> None:
+                 max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS, explicit_cache: bool = False,
+                 **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.context = context_budget
         self.projects = projects
@@ -324,6 +343,8 @@ class CodeChatAgent(FunctionCallAgent):
         self.extra_body = dict(extra_body or {})
         # 单次请求的输出上限，来自配置 LLM_MAX_OUTPUT_TOKENS。
         self.max_output_tokens = max_output_tokens
+        # 是否使用显式缓存（cache_control 标记），来自配置 LLM_EXPLICIT_CACHE。
+        self.explicit_cache = explicit_cache
         self.turns: list[Turn] = []
 
     def _build_tool_schemas(self) -> list[dict[str, Any]]:
@@ -384,7 +405,7 @@ class CodeChatAgent(FunctionCallAgent):
                  max_tokens: int | None, extra_body: dict[str, Any] | None) -> dict[str, Any]:
         request: dict[str, Any] = {
             "model": self.llm.model,
-            "messages": messages,
+            "messages": with_cache_markers(messages) if self.explicit_cache else messages,
             "stream": True,
             "stream_options": {"include_usage": True},
             "temperature": self.llm.temperature,
@@ -430,10 +451,10 @@ class CodeChatAgent(FunctionCallAgent):
         stream = self.llm._client.chat.completions.create(**request)
         parts: list[str] = []
         reasoning: list[str] = []
+        prompt_tokens = cached_tokens = created_tokens = 0
         held: list[str] = []
         holding = hold_suspicious
         calls: dict[int, dict[str, str]] = {}
-        prompt_tokens = 0
         finished, expired = threading.Event(), threading.Event()
         deadline = time.monotonic() + STREAM_DEADLINE_SECONDS
 
@@ -457,7 +478,11 @@ class CodeChatAgent(FunctionCallAgent):
                     prompt_tokens = chunk_usage.prompt_tokens or 0
                     usage["completion_tokens"] += chunk_usage.completion_tokens or 0
                     details = getattr(chunk_usage, "prompt_tokens_details", None)
-                    usage["cached_tokens"] += getattr(details, "cached_tokens", 0) or 0
+                    cached_tokens = getattr(details, "cached_tokens", 0) or 0
+                    usage["cached_tokens"] += cached_tokens
+                    # 显式缓存本次新写入缓存的部分（按输入价约 125% 计费）。
+                    created_tokens = getattr(details, "cache_creation_input_tokens", 0) or 0
+                    usage["cache_creation_tokens"] += created_tokens
                     output_details = getattr(chunk_usage, "completion_tokens_details", None)
                     usage["reasoning_tokens"] += getattr(output_details, "reasoning_tokens", 0) or 0
                 for choice in getattr(chunk, "choices", None) or []:
@@ -506,6 +531,9 @@ class CodeChatAgent(FunctionCallAgent):
         if expired.is_set():
             raise httpx.ReadTimeout(f"模型响应超过 {STREAM_DEADLINE_SECONDS:.0f} 秒")
         usage["requests"] += 1
+        # 每次请求的输入和缓存命中，用于分析上下文布局是否破坏前缀缓存。
+        logger.debug("请求用量：输入 %d，缓存命中 %d，消息 %d 条，写入缓存 %d", prompt_tokens, cached_tokens,
+                     len(request["messages"]), created_tokens)
         if prompt_tokens:
             usage["prompt_tokens"] += prompt_tokens
             usage["last_prompt_tokens"] = prompt_tokens
@@ -529,7 +557,7 @@ class CodeChatAgent(FunctionCallAgent):
         self.projects.begin_turn(question)
         messages = self._build_messages(question)
         tools = self._build_tool_schemas()
-        usage = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
+        usage = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cache_creation_tokens": 0,
                  "reasoning_tokens": 0, "last_prompt_tokens": 0, "last_estimated_prompt_tokens": 0,
                  # 因输出长度达到 max_tokens 而被截断的请求数（思考也计入输出长度）。
                  "length_stops": 0}
@@ -830,6 +858,7 @@ def create_chat_agent(projects: ProjectSet | None = None, permissions: Permissio
         raise ValueError("LLM_CONTEXT_BUDGET 不能大于 LLM_MAX_INPUT_TOKENS。")
     extra_body = read_extra_body()
     max_output = read_positive_int("LLM_MAX_OUTPUT_TOKENS") if os.getenv("LLM_MAX_OUTPUT_TOKENS") else DEFAULT_MAX_OUTPUT_TOKENS
+    explicit_cache = os.getenv("LLM_EXPLICIT_CACHE", "").strip().lower() == "true"
 
     llm = HelloAgentsLLM(
         model=os.environ["LLM_MODEL_ID"],
@@ -849,4 +878,5 @@ def create_chat_agent(projects: ProjectSet | None = None, permissions: Permissio
         permissions=permissions,
         extra_body=extra_body,
         max_output_tokens=max_output,
+        explicit_cache=explicit_cache,
     )

@@ -13,13 +13,14 @@ import httpx
 import openai
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from app.agents.chat_agent import ContextBudget, clear_tool_result, create_chat_agent
+from app.agents.chat_agent import ContextBudget, clear_tool_result, create_chat_agent, with_cache_markers
 from app.projects.authorized import AuthorizedProjects
 from app.projects.project_set import ProjectSet
 
 ENV = {
     "LLM_MODEL_ID": "test-model", "LLM_API_KEY": "test-key", "LLM_BASE_URL": "http://127.0.0.1:9/v1",
     "LLM_MAX_INPUT_TOKENS": "991808", "LLM_CONTEXT_BUDGET": "128000", "LLM_EXTRA_BODY": '{"enable_thinking": false}',
+    "LLM_EXPLICIT_CACHE": "false",
 }
 
 
@@ -527,3 +528,17 @@ class ChatAgentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CacheMarkerTests(unittest.TestCase):
+    def test_marks_system_and_last_message_without_changing_original(self):
+        messages = [{"role": "system", "content": "规则"}, {"role": "user", "content": "问"},
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]},
+                    {"role": "tool", "tool_call_id": "1", "content": "结果"}]
+        marked = with_cache_markers(messages)
+        marker = {"type": "ephemeral"}
+        self.assertEqual(marked[0]["content"], [{"type": "text", "text": "规则", "cache_control": marker}])
+        self.assertEqual(marked[3]["content"], [{"type": "text", "text": "结果", "cache_control": marker}])
+        self.assertEqual(marked[3]["tool_call_id"], "1")
+        self.assertEqual(marked[1:3], messages[1:3])
+        self.assertEqual(messages[0]["content"], "规则")  # 原消息不变

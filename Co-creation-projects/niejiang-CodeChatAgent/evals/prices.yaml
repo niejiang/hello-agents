@@ -1,9 +1,12 @@
 # 各模型价格（每百万 Token），用于估算评测费用。价格变动时直接修改这里。
 # qwen3.7-plus：百炼北京区域，输入 256K 以内档；隐式缓存命中按输入价 20% 计。
+# 显式缓存（LLM_EXPLICIT_CACHE=true）：命中按输入价 10%，写入缓存按 125%。
 qwen3.7-plus:
   currency: 元
   input: 2
   cached: 0.4
+  explicit_cached: 0.2
+  cache_creation: 2.5
   output: 8
 
 # deepseek-v4-pro：按工作日高峰时段（北京时间 9–12、14–18 点）计价，其他时段半价。

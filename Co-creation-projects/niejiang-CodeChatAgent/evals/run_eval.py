@@ -84,8 +84,13 @@ def estimate_cost(usage: dict[str, Any], price: dict[str, Any] | None) -> float 
     if not price or not usage:
         return None
     cached = usage.get("cached_tokens", 0)
-    fresh = usage.get("prompt_tokens", 0) - cached
-    return (fresh * price["input"] + cached * price["cached"] + usage.get("completion_tokens", 0) * price["output"]) / 1e6
+    created = usage.get("cache_creation_tokens", 0)
+    fresh = usage.get("prompt_tokens", 0) - cached - created
+    # 显式缓存：命中与写入另有价格；未配置时按隐式缓存命中价、原价估算。
+    explicit = bool(created) or usage.get("explicit_cache", False)
+    hit_price = price.get("explicit_cached", price["cached"]) if explicit else price["cached"]
+    return (fresh * price["input"] + cached * hit_price + created * price.get("cache_creation", price["input"])
+            + usage.get("completion_tokens", 0) * price["output"]) / 1e6
 
 
 def run_case(session: Any, question: str) -> dict[str, Any]:
