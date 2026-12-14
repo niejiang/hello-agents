@@ -112,10 +112,10 @@ class ChatAgentTests(unittest.TestCase):
         completions = self.use(
             [
                 chunk("我先搜索。"),
-                chunk(tool_calls=[call_delta(0, "c1", "search_code", '{"query": "foo')]),
-                chunk(tool_calls=[call_delta(1, "c2", "search_code", '{"query":')]),
-                chunk(tool_calls=[call_delta(0, None, None, '(a, b)"}')]),
-                chunk(tool_calls=[call_delta(1, None, None, ' "items[0]"}')]),
+                chunk(tool_calls=[call_delta(0, "c1", "Grep", '{"pattern": "foo')]),
+                chunk(tool_calls=[call_delta(1, "c2", "Grep", '{"pattern":')]),
+                chunk(tool_calls=[call_delta(0, None, None, '\\\\(a, b\\\\)", "output_mode": "content"}')]),
+                chunk(tool_calls=[call_delta(1, None, None, ' "items\\\\[0\\\\]", "output_mode": "content"}')]),
             ],
             [chunk("找到"), chunk("了")],
         )
@@ -123,14 +123,14 @@ class ChatAgentTests(unittest.TestCase):
         kinds = [e["type"] for e in events]
         self.assertEqual(kinds, ["text_delta", "tool_start", "tool_end", "tool_start", "tool_end",
                                  "text_delta", "text_delta", "done"])
-        self.assertEqual(events[1]["arguments"], {"query": "foo(a, b)"})
-        self.assertEqual(events[3]["arguments"], {"query": "items[0]"})
+        self.assertEqual(events[1]["arguments"], {"pattern": r"foo\(a, b\)", "output_mode": "content"})
+        self.assertEqual(events[3]["arguments"], {"pattern": r"items\[0\]", "output_mode": "content"})
         self.assertTrue(events[2]["ok"])
         self.assertEqual(events[-1]["answer"], "找到了")
         results = self.tool_messages(completions.requests[1])
         self.assertEqual([m["tool_call_id"] for m in results], ["c1", "c2"])
-        self.assertIn("app.py:1: x = foo(a, b)", results[0]["content"])
-        self.assertIn("app.py:2: items[0] = 1", results[1]["content"])
+        self.assertIn("app.py:1:x = foo(a, b)", results[0]["content"])
+        self.assertIn("app.py:2:items[0] = 1", results[1]["content"])
         self.assertTrue(all(stream.closed for stream in completions.streams))
 
     def test_request_uses_streaming_strict_schemas_and_options(self):
@@ -140,30 +140,32 @@ class ChatAgentTests(unittest.TestCase):
         self.assertTrue(request["stream"])
         self.assertEqual(request["stream_options"], {"include_usage": True})
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in request["tools"]}
-        self.assertEqual(set(schemas), {"open_project", "list_files", "search_code", "find_files", "read_file"})
+        self.assertEqual(set(schemas), {"open_project", "list_files", "Grep", "Glob", "Read"})
         self.assertTrue(all(schema["additionalProperties"] is False for schema in schemas.values()))
-        self.assertEqual(schemas["read_file"]["properties"]["start"]["minimum"], 1)
+        self.assertEqual(schemas["Read"]["properties"]["offset"]["minimum"], 1)
+        self.assertEqual(schemas["Grep"]["properties"]["output_mode"]["enum"], ["files_with_matches", "content", "count"])
+        self.assertIn("-i", schemas["Grep"]["properties"])
         self.assertEqual(request["tool_choice"], "auto")
         self.assertEqual(request["max_tokens"], 4096)
         self.assertEqual(request["extra_body"], {"enable_thinking": False})
 
     def test_invalid_json_arguments_are_reported_to_model(self):
         completions = self.use(
-            tool_round(("c1", "read_file", '{"path": "app.py",')),
-            tool_round(("c2", "read_file", '{"path": "app.py", "start": 1, "end": 1}')),
+            tool_round(("c1", "Read", '{"file_path": "app.py",')),
+            tool_round(("c2", "Read", '{"file_path": "app.py", "offset": 1, "limit": 1}')),
             [chunk("第 1 行是赋值")],
         )
         events = self.events()
         first_end = next(e for e in events if e["type"] == "tool_end")
         self.assertFalse(first_end["ok"])
         self.assertIn("参数不是合法的 JSON", self.tool_messages(completions.requests[1])[0]["content"])
-        self.assertIn("1: x = foo(a, b)", self.tool_messages(completions.requests[2])[1]["content"])
+        self.assertIn("1\tx = foo(a, b)", self.tool_messages(completions.requests[2])[1]["content"])
         self.assertEqual(events[-1]["answer"], "第 1 行是赋值")
 
     def test_unknown_or_bad_arguments_return_tool_error(self):
         completions = self.use(
-            tool_round(("c1", "read_file", json.dumps({"path": "app.py", "line": 3})),
-                       ("c2", "read_file", json.dumps({"path": "../outside"})),
+            tool_round(("c1", "Read", json.dumps({"file_path": "app.py", "line": 3})),
+                       ("c2", "Read", json.dumps({"file_path": "../outside"})),
                        ("c3", "no_such_tool", "{}")),
             [chunk("无法读取")],
         )
@@ -263,7 +265,7 @@ class ChatAgentTests(unittest.TestCase):
 
     def test_history_keeps_answer_and_tool_summary(self):
         completions = self.use(
-            tool_round(("c1", "read_file", json.dumps({"path": "app.py", "start": 1, "end": 1}))),
+            tool_round(("c1", "Read", json.dumps({"file_path": "app.py", "offset": 1, "limit": 1}))),
             [chunk("第一轮回答")],
             [chunk("第二轮回答")],
         )
@@ -319,7 +321,7 @@ class ChatAgentTests(unittest.TestCase):
                                 completion_tokens_details=SimpleNamespace(reasoning_tokens=12))
         completions = self.use(
             [SimpleNamespace(choices=[SimpleNamespace(delta=thought)], usage=None),
-             *tool_round(("c1", "search_code", f'{{"query": "foo", "project": "{self.alias}"}}')),
+             *tool_round(("c1", "Grep", f'{{"pattern": "foo", "project": "{self.alias}"}}')),
              SimpleNamespace(choices=[], usage=usage)],
             [chunk("找到了")],
             [chunk("第二问")],
@@ -353,23 +355,23 @@ class ChatAgentTests(unittest.TestCase):
 
     def test_repeated_call_is_not_executed_again(self):
         """第 2 层：完全相同的调用不再执行，告诉模型它在第几次已做过；第一次的结果原样保留。"""
-        read = json.dumps({"path": "app.py", "start": 1, "end": 2})
-        completions = self.use(tool_round(("c1", "read_file", read)), tool_round(("c2", "read_file", read)),
+        read = json.dumps({"file_path": "app.py", "offset": 1, "limit": 2})
+        completions = self.use(tool_round(("c1", "Read", read)), tool_round(("c2", "Read", read)),
                                [chunk("回答")])
         done = self.events()[-1]
         first, second = self.tool_messages(completions.requests[2])
-        self.assertIn("1: x = foo(a, b)", first["content"])
+        self.assertIn("1\tx = foo(a, b)", first["content"])
         self.assertTrue(second["content"].startswith(f"[重复调用，未重新执行：与本轮第 1 次调用（在 {self.alias} 中读取了 app.py:1-2）相同"))
         self.assertEqual(second["tool_call_id"], "c2")
         self.assertEqual(done["context"]["duplicate_calls"], 1)
 
     def test_case_insensitive_search_variants_count_as_duplicates(self):
-        """不区分大小写时 alipay 与 AliPay 结果相同，算重复；区分大小写或范围不同则不算。"""
-        search = lambda q, **kw: json.dumps({"query": q, **kw})  # noqa: E731
+        """不区分大小写（-i）时 foo 与 FOO 结果相同，算重复；区分大小写或范围不同则不算。"""
+        search = lambda q, **kw: json.dumps({"pattern": q, **kw})  # noqa: E731
         completions = self.use(
-            tool_round(("c1", "search_code", search("foo")), ("c2", "search_code", search("FOO")),
-                       ("c3", "search_code", search("FOO", case_sensitive=True)),
-                       ("c4", "search_code", search("foo", glob="*.py"))),
+            tool_round(("c1", "Grep", search("foo", **{"-i": True})), ("c2", "Grep", search("FOO", **{"-i": True})),
+                       ("c3", "Grep", search("FOO")),
+                       ("c4", "Grep", search("foo", glob="*.py", **{"-i": True}))),
             [chunk("回答")],
         )
         done = self.events()[-1]
@@ -410,7 +412,7 @@ class ChatAgentTests(unittest.TestCase):
 
     def test_progress_note_every_ten_calls_lists_searches(self):
         """累计 10 次工具调用后，在该轮最后一条工具结果末尾附进度提醒，列出无匹配和有匹配的搜索；之前的消息不改动。"""
-        search = lambda q: ("search_code", json.dumps({"query": q}))  # noqa: E731
+        search = lambda q: ("Grep", json.dumps({"pattern": q}))  # noqa: E731
         first = [(f"a{i}", *search(f"nothing{i}")) for i in range(6)]
         second = [(f"b{i}", *search("foo" if i == 0 else f"none{i}")) for i in range(5)]
         completions = self.use(tool_round(*first), tool_round(*second), [chunk("回答")])
@@ -427,12 +429,13 @@ class ChatAgentTests(unittest.TestCase):
         self.assertEqual(done["context"]["progress_notes"], 1)
 
     def test_narrower_search_after_complete_miss_is_skipped(self):
-        """全项目搜索确认没有匹配后，同一内容在子目录或某类文件中再搜不执行；有匹配时缩小范围照常执行。"""
-        search = lambda q, **kw: json.dumps({"query": q, **kw})  # noqa: E731
+        """全项目搜索确认没有匹配后，同一内容在子目录或某类文件中再搜不执行；有匹配、
+        匹配方式不同（不区分大小写、跨行）时照常执行。"""
+        search = lambda q, **kw: json.dumps({"pattern": q, **kw})  # noqa: E731
         completions = self.use(
-            tool_round(("c1", "search_code", search("alipay")), ("c2", "search_code", search("foo"))),
-            tool_round(("c3", "search_code", search("AliPay", glob="*.yml")), ("c4", "search_code", search("alipay", path="src")),
-                       ("c5", "search_code", search("foo", glob="*.py")), ("c6", "search_code", search("alipay", regex=True))),
+            tool_round(("c1", "Grep", search("alipay")), ("c2", "Grep", search("foo"))),
+            tool_round(("c3", "Grep", search("alipay", glob="*.yml")), ("c4", "Grep", search("alipay", path="src")),
+                       ("c5", "Grep", search("foo", glob="*.py")), ("c6", "Grep", search("alipay", **{"-i": True}))),
             [chunk("回答")],
         )
         done = self.events()[-1]
@@ -444,8 +447,8 @@ class ChatAgentTests(unittest.TestCase):
 
     def test_repeated_call_runs_again_after_result_was_cleared(self):
         """M2 已把第一次的结果清理掉时，重复调用要重新执行，取回内容。"""
-        read = json.dumps({"path": "app.py", "start": 1, "end": 2})
-        completions = self.use(tool_round(("c1", "read_file", read)), tool_round(("c2", "read_file", read)),
+        read = json.dumps({"file_path": "app.py", "offset": 1, "limit": 2})
+        completions = self.use(tool_round(("c1", "Read", read)), tool_round(("c2", "Read", read)),
                                [chunk("回答")])
         def clear_all(messages, records, keep=0):
             # 只清理第一次读取的结果，模拟 M2 清理较早的工具结果。
@@ -458,15 +461,15 @@ class ChatAgentTests(unittest.TestCase):
                 patch.object(ContextBudget, "tool_clear_limit", new_callable=PropertyMock, return_value=0):
             self.events()
         second = self.tool_messages(completions.requests[2])[1]
-        self.assertIn("1: x = foo(a, b)", second["content"])
+        self.assertIn("1\tx = foo(a, b)", second["content"])
 
     def test_old_tool_results_cleared_over_60_percent_of_budget(self):
         """M2：本轮占用超过预算 60% 时清理较早的工具结果，保留最近 3 条原文和全部工具调用。"""
         root = Path(self.temp.name)
         (root / "big.py").write_text("".join(f"value_{i} = {'x' * 40}\n" for i in range(500)), encoding="utf-8")
         self.agent.context = ContextBudget(budget=8000, max_input=991808)
-        reads = [tool_round((f"c{i}", "read_file", json.dumps({"path": "big.py", "start": i * 100 + 1,
-                                                               "end": i * 100 + 100}))) for i in range(5)]
+        reads = [tool_round((f"c{i}", "Read", json.dumps({"file_path": "big.py", "offset": i * 100 + 1,
+                                                          "limit": 100}))) for i in range(5)]
         completions = self.use(*reads, [chunk("回答")])
         events = self.events()
         cleared = [e for e in events if e["type"] == "context_trimmed"]
@@ -505,7 +508,7 @@ class ChatAgentTests(unittest.TestCase):
             agent = create_chat_agent(None)
         self.assertEqual(len(agent._build_tool_schemas()), 5)
         agent.llm._client = self.agent.llm._client
-        completions = FakeCompletions([tool_round(("c1", "read_file", json.dumps({"path": "a.py"}))), [chunk("请提供路径")]])
+        completions = FakeCompletions([tool_round(("c1", "Read", json.dumps({"file_path": "a.py"}))), [chunk("请提供路径")]])
         agent.llm._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
         list(agent.run_stream("你好", max_tool_iterations=2))
         self.assertEqual(completions.requests[0]["messages"][-1]["content"], "你好")

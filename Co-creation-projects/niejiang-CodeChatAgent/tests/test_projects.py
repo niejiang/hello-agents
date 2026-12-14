@@ -120,21 +120,38 @@ class ProjectSetTests(unittest.TestCase):
         with self.assertRaisesRegex(ProjectAccessError, "尚未打开任何项目"):
             self.projects.tool_read("main.py")
         self.projects.open(str(self.alpha), explicit=True)
-        self.assertIn("1: def alpha():", self.projects.tool_read("main.py"))
+        self.assertIn("1\tdef alpha():", self.projects.tool_read("main.py"))
         self.projects.open(str(self.beta), explicit=True)
         with self.assertRaisesRegex(ProjectAccessError, "请用 project 参数指定：alpha、beta"):
             self.projects.tool_read("main.py")
         with self.assertRaisesRegex(ProjectAccessError, "未打开名为“gamma”"):
             self.projects.tool_read("main.py", project="gamma")
-        self.assertIn("1: export const alpha", self.projects.tool_read("app.ts", project="beta"))
+        self.assertIn("1\texport const alpha", self.projects.tool_read("app.ts", project="beta"))
 
     def test_search_all_open_projects_prefixes_alias(self):
         self.projects.open(str(self.alpha), explicit=True)
         self.projects.open(str(self.beta), explicit=True)
-        result = self.projects.tool_search("alpha")
-        self.assertEqual(result.splitlines(), ["alpha:main.py:1: def alpha():", "beta:app.ts:1: export const alpha = 2"])
+        result = self.projects.tool_grep("alpha", output_mode="content")
+        self.assertEqual(result.splitlines(), ["alpha:main.py:1:def alpha():", "beta:app.ts:1:export const alpha = 2"])
+        # 默认只列出文件（与 Claude Code 的 Grep 一致）。
+        self.assertEqual(self.projects.tool_grep("alpha").splitlines(),
+                         ["找到 1 个文件（共 1 处匹配）", "alpha:main.py", "找到 1 个文件（共 1 处匹配）", "beta:app.ts"])
+        self.assertIn("alpha:main.py", self.projects.tool_glob("*.py"))
         # 搜索全部项目不改变“最近使用”。
         self.assertEqual([p.alias for p in self.projects.projects()], ["beta", "alpha"])
+
+    def test_alias_written_into_path_is_removed(self):
+        """模型把项目简称写进 path 时去掉简称；路径本身存在时不改动。"""
+        self.projects.open(str(self.alpha), explicit=True)
+        for path in ("alpha", "alpha/", "alpha:."):
+            with self.subTest(path=path):
+                self.assertIn("main.py", self.projects.tool_grep("alpha", path=path))
+        self.assertIn("1\tdef alpha", self.projects.tool_read("alpha/main.py"))
+        self.assertIn("1\tdef alpha", self.projects.tool_read("alpha:main.py"))
+        self.assertIn("main.py", self.projects.tool_list("alpha"))
+        (self.alpha / "alpha").mkdir()
+        (self.alpha / "alpha" / "inner.py").write_text("inner = 1\n", encoding="utf-8")
+        self.assertEqual(self.projects.tool_list("alpha").splitlines()[1:], ["inner.py"])
 
     def test_revoked_project_can_no_longer_be_read(self):
         self.projects.open(str(self.alpha), explicit=True)
@@ -182,8 +199,8 @@ class MultiProjectAgentTests(unittest.TestCase):
         completions = self.use(
             tool_round(("c1", "open_project", json.dumps({"path": str(self.alpha)})),
                        ("c2", "open_project", json.dumps({"path": str(self.beta)}))),
-            tool_round(("c3", "search_code", json.dumps({"query": "alpha"})),
-                       ("c4", "read_file", json.dumps({"project": "beta", "path": "app.ts", "start": 1, "end": 1}))),
+            tool_round(("c3", "Grep", json.dumps({"pattern": "alpha"})),
+                       ("c4", "Read", json.dumps({"project": "beta", "file_path": "app.ts", "offset": 1, "limit": 1}))),
             [chunk("两者都定义了 alpha")],
         )
         events = list(self.agent.run_stream(f"比较 {self.alpha} 和 {self.beta}", max_tool_iterations=4))
@@ -191,9 +208,9 @@ class MultiProjectAgentTests(unittest.TestCase):
         self.assertEqual([(e["name"], e["path"]) for e in opened], [("alpha", str(self.alpha)), ("beta", str(self.beta))])
         results = [m["content"] for m in completions.requests[2]["messages"] if m["role"] == "tool"]
         self.assertTrue(results[0].startswith("已打开项目：alpha"))
-        self.assertIn("alpha:main.py:1: def alpha():", results[2])
-        self.assertIn("beta:app.ts:1: export const alpha = 2", results[2])
-        self.assertTrue(results[3].startswith("项目：beta\n文件：app.ts"))
+        self.assertIn("alpha:main.py", results[2])
+        self.assertIn("beta:app.ts", results[2])
+        self.assertTrue(results[3].startswith("项目：beta\n     1\texport const alpha"))
         summary = self.agent.turns[-1].tool_summary
         self.assertIn("在全部已打开项目中搜索了“alpha”", summary)
         self.assertIn("在 beta 中读取了 app.ts:1-1", summary)

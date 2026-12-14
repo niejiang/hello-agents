@@ -20,7 +20,7 @@ from hello_agents.agents import FunctionCallAgent
 from app.projects.authorized import AuthorizedProjects
 from app.projects.permissions import ALLOW, STOPPED, TIMEOUT, PermissionBroker
 from app.projects.project_set import ProjectSet
-from app.tools.code_tools import create_code_registry, default_read_end
+from app.tools.code_tools import DEFAULT_READ_LINES, create_code_registry
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +61,10 @@ WRAP_UP_ROUNDS = 3
 PROGRESS_EVERY = 10
 # 进度提醒中最多列出的搜索条数（最近的优先）。
 PROGRESS_MAX_SEARCHES = 24
+# Grep 中影响结果的参数，用于判断两次搜索是否相同。
+GREP_SCOPE_KEYS = ("path", "glob", "type", "output_mode", "-i", "-A", "-B", "-C", "-n", "head_limit", "offset", "multiline")
 # 只读查询工具：完全相同的调用结果不变，重复时不再执行（第 2 层）。
-QUERY_TOOLS = {"search_code", "find_files", "list_files", "read_file"}
+QUERY_TOOLS = {"Grep", "Glob", "list_files", "Read"}
 # 轮数用完、强制作答前追加的说明；只用于本次请求，不写入历史。
 FORCED_ANSWER_NOTE = (
     "[系统提示：本轮工具调用次数已用完，不能再调用任何工具。请根据目前已获取的信息直接给出尽可能完整的回答，"
@@ -160,17 +162,17 @@ def describe_call(name: str, arguments: dict[str, Any], default_project: str | N
     if name == "open_project":
         return f"打开了项目 {arguments.get('path', '?')}"
     project = arguments.get("project") or default_project
-    where = f"在 {project} 中" if project else ("在全部已打开项目中" if name == "search_code" else "")
-    if name == "read_file":
-        start = arguments.get("start", 1)
-        end = arguments.get("end") or (default_read_end(start) if isinstance(start, int) else "?")
-        return f"{where}读取了 {arguments.get('path', '?')}:{start}-{end}"
-    if name == "search_code":
+    where = f"在 {project} 中" if project else ("在全部已打开项目中" if name in ("Grep", "Glob") else "")
+    if name == "Read":
+        offset = arguments.get("offset") or 1
+        limit = arguments.get("limit") or DEFAULT_READ_LINES
+        end = offset + limit - 1 if isinstance(offset, int) and isinstance(limit, int) else "?"
+        return f"{where}读取了 {arguments.get('file_path', '?')}:{offset}-{end}"
+    if name == "Grep":
         # 范围和选项不同的搜索不算重复调用（M2 去重依据此说明）。
-        scope = [f"{key}={arguments[key]}" for key in ("path", "glob", "regex", "case_sensitive", "context", "output", "limit")
-                 if arguments.get(key) not in (None, "", ".", False, 0)]
-        return f"{where}搜索了“{arguments.get('query', '')}”" + (f"（{'，'.join(scope)}）" if scope else "")
-    if name == "find_files":
+        scope = [f"{key}={arguments[key]}" for key in GREP_SCOPE_KEYS if arguments.get(key) not in (None, "", ".", False, 0)]
+        return f"{where}搜索了“{arguments.get('pattern', '')}”" + (f"（{'，'.join(scope)}）" if scope else "")
+    if name == "Glob":
         scope = f"（path={arguments['path']}）" if arguments.get("path") not in (None, "", ".") else ""
         return f"{where}查找了文件 {arguments.get('pattern', '')}{scope}"
     if name == "list_files":
@@ -212,22 +214,24 @@ def clear_tool_result(messages: list[dict[str, Any]], record: ToolRecord, note: 
 def call_key(name: str, arguments: dict[str, Any], default_project: str | None = None) -> str:
     """判断两次调用是否完全相同的依据：与 describe_call 相同，但不区分大小写的搜索词统一为小写
     （如 alipay、aliPay、AliPay 的结果完全一样）。"""
-    if name == "search_code" and not arguments.get("case_sensitive"):
-        arguments = {**arguments, "query": str(arguments.get("query", "")).lower()}
+    if name == "Grep" and arguments.get("-i"):
+        arguments = {**arguments, "pattern": str(arguments.get("pattern", "")).lower()}
     return describe_call(name, arguments, default_project)
 
 
-def search_identity(arguments: dict[str, Any]) -> tuple[str, bool]:
-    """搜什么：搜索词（不区分大小写时转小写）和是否为正则；范围、输出格式不影响有没有匹配。"""
-    query = str(arguments.get("query", ""))
-    return (query if arguments.get("case_sensitive") else query.lower(), bool(arguments.get("regex")))
+def search_identity(arguments: dict[str, Any]) -> tuple[str, bool, bool]:
+    """搜什么：正则（不区分大小写时转小写）、是否区分大小写、是否跨行；范围、输出格式不影响有没有匹配。"""
+    pattern = str(arguments.get("pattern", ""))
+    ignore_case = bool(arguments.get("-i"))
+    return (pattern.lower() if ignore_case else pattern, ignore_case, bool(arguments.get("multiline")))
 
 
 def search_scope(arguments: dict[str, Any], default_project: str | None) -> tuple[str, str, str]:
     """在哪搜：(项目, 目录, 文件模式)。未指定项目且打开了多个项目时为全部项目（*）。"""
     project = arguments.get("project") or default_project or "*"
     path = str(arguments.get("path") or ".").strip().strip("/") or "."
-    return project, path, str(arguments.get("glob") or "")
+    files = "|".join(filter(None, (str(arguments.get("glob") or ""), arguments.get("type") and f"type={arguments['type']}")))
+    return project, path, files
 
 
 def scope_covers(big: tuple[str, str, str], small: tuple[str, str, str]) -> bool:
@@ -256,18 +260,14 @@ def search_hits(output: str) -> int | None:
     if total:
         return int(total.group(1))
     lines = output.splitlines()
-    hits = sum(1 for line in lines if re.match(r"^\S.*?:\d+: ", line))
-    if hits:
-        return hits
-    files = [int(m.group(1)) for line in lines if (m := re.search(r"（(\d+)）$", line))]
-    return sum(files) if files else None
+    hits = sum(1 for line in lines if re.match(r"^\S.*?:\d+:", line))
+    return hits or None
 
 
 def search_brief(arguments: dict[str, Any]) -> str:
     """进度提醒里的一条搜索：“词”加上非默认的范围。"""
-    scope = [str(arguments[key]) for key in ("path", "glob") if arguments.get(key) not in (None, "", ".")]
-    regex = "，正则" if arguments.get("regex") else ""
-    return f"“{arguments.get('query', '')}”" + (f"（{'，'.join(scope)}{regex}）" if scope or regex else "")
+    scope = [str(arguments[key]) for key in ("path", "glob", "type") if arguments.get(key) not in (None, "", ".")]
+    return f"“{arguments.get('pattern', '')}”" + (f"（{'，'.join(scope)}）" if scope else "")
 
 
 def progress_note(calls: int, searches: list[tuple[str, int | None]], reads: int) -> str:
@@ -634,7 +634,7 @@ class CodeChatAgent(FunctionCallAgent):
                 earlier = seen.get(key) if key else None
                 # 大范围已完整搜索且没有匹配时，同一内容在其子范围内必然也没有（不依赖结果是否仍在上下文中）。
                 covering = None
-                if valid and call["name"] == "search_code" and (earlier is None or earlier.cleared):
+                if valid and call["name"] == "Grep" and (earlier is None or earlier.cleared):
                     identity = search_identity(arguments)
                     scope = search_scope(arguments, self.projects.single_alias())
                     covering = next((record for found, area, record in misses
@@ -660,11 +660,11 @@ class CodeChatAgent(FunctionCallAgent):
                     record = ToolRecord(len(messages) - 1, label, call_number)
                     records.append(record)
                     seen[key] = record
-                    if call["name"] == "search_code":
+                    if call["name"] == "Grep":
                         searches.append((search_brief(arguments), search_hits(output)))
-                    elif call["name"] == "read_file":
+                    elif call["name"] == "Read":
                         reads += 1
-                    if call["name"] == "search_code" and is_complete_miss(output):
+                    if call["name"] == "Grep" and is_complete_miss(output):
                         misses.append((search_identity(arguments),
                                        search_scope(arguments, self.projects.single_alias()), record))
             # 剩余轮数不多时提醒模型收尾，让它主动总结，而不是在强制作答时才停下。
@@ -782,14 +782,14 @@ SYSTEM_PROMPT = """你是一个友好的通用助手，擅长分析代码，请�
 open_project 优先使用用户消息中写出的路径或已授权项目。其他路径（例如代码中提到的另一个目录）只在确有必要时尝试，打开前需要用户在界面上确认；用户拒绝或超时后不要再次尝试。
 
 【查看代码】涉及项目代码的问题先用工具查证，按“找文件 → 缩小范围 → 读代码”的顺序：
-1. 不知道文件在哪时，用 find_files 按文件名查找，用 list_files 了解目录结构。
-2. 用 search_code 定位定义和调用处。关键词常见时，用 path 限定目录、glob 限定文件类型，或用 regex 精确匹配；需要先了解分布时设 output 为 files 或 count；需要看上下文时设 context。同一个东西有多种叫法时，用正则合并成一次搜索（如 feishu|lark|飞书），不要一个词搜一次。
+1. 不知道文件在哪时，用 Glob 按文件名模式查找，用 list_files 了解目录结构。
+2. 用 Grep 定位定义和调用处。pattern 按正则匹配，默认区分大小写；默认只列出命中的文件，需要看匹配行时设 output_mode 为 content（可用 -C 看上下文），统计数量时设为 count。关键词常见时，用 path 限定目录，用 glob 或 type 限定文件类型。同一个东西有多种叫法时，用正则合并成一次搜索（如 feishu|lark|飞书），不要一个词搜一次。
 3. 搜索结果出现“结果已截断”时，说明还有未显示的匹配，应缩小范围后再搜，不要只依据部分结果下结论。
-4. 用 read_file 读取相关代码，一次可读较大范围（省略 end 时读 500 行，最多 1000 行）；结果会给出文件总行数，没读完时按提示的行范围继续读取。
+4. 用 Read 读取相关代码，默认从文件开头读 2000 行；文件太长时按提示用 offset 和 limit 分段读取。
 5. 概览类问题（如项目架构、业务说明、多个项目的对比）先看 README、目录结构、构建文件和入口代码，按项目、按模块概括，不要逐个页面深挖；细节留给用户追问。
 6. 问代码中是否有某个功能时，除了搜名字，还要直接读依赖声明、入口注册、数据定义这些必然痕迹。都没有就直接下结论“项目中没有”；有部分痕迹就顺着追，不能下“没有”的结论。
 工具调用次数有限，收到“还剩 N 次”的提示后应尽快收尾。
-打开多个项目时，list_files、read_file、find_files 必须用 project 参数指定项目；search_code 省略 project 会搜索全部已打开项目。相互独立的查询可以在同一轮中同时调用多个工具，例如比较两个项目时对两边同时搜索。
+打开多个项目时，list_files、Read 必须用 project 参数指定项目；Grep、Glob 省略 project 会在全部已打开项目中查找。相互独立的查询可以在同一轮中同时调用多个工具，例如比较两个项目时对两边同时搜索。
 
 【回答】
 1. 先给结论：开头一两句直接回答问题，结论要明确，不用“可能”“似乎”之类的含糊说法；确实无法确定时，说明还缺什么证据。流程、调用链、架构类问题，在开头用一行箭头图给出全貌，再分段展开；定位类问题开头直接给出文件和行号，不展开调用链，除非用户问到。

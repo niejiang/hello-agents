@@ -501,16 +501,17 @@ function describeCall(call: ToolCall) {
   const args = argsOf(call)
   const project = args.project ? `${args.project}:` : ''
   if (call.name === 'open_project') return `打开项目 ${call.opened?.name ?? args.path ?? ''}`
-  if (call.name === 'read_file') {
-    const range = args.start || args.end ? `:${args.start ?? 1}-${args.end ?? ''}` : ''
-    return `读取 ${project}${args.path ?? '?'}${range}`
+  if (call.name === 'Read') {
+    const range = args.offset || args.limit ? `:${args.offset ?? 1}${args.limit ? `+${args.limit}` : ''}` : ''
+    return `读取 ${project}${args.file_path ?? '?'}${range}`
   }
-  if (call.name === 'search_code') {
-    const scope = [args.project, args.path && args.path !== '.' ? args.path : '', args.glob, args.regex ? '正则' : '',
-      args.output === 'files' ? '只列文件' : args.output === 'count' ? '统计' : ''].filter(Boolean)
-    return `搜索 “${args.query ?? ''}”${scope.length ? `（${scope.join(' · ')}）` : ''}`
+  if (call.name === 'Grep') {
+    const scope = [args.project, args.path && args.path !== '.' ? args.path : '', args.glob, args.type,
+      args['-i'] ? '不区分大小写' : '', args.output_mode === 'content' ? '显示内容' : args.output_mode === 'count' ? '统计' : '']
+      .filter(Boolean)
+    return `搜索 “${args.pattern ?? ''}”${scope.length ? `（${scope.join(' · ')}）` : ''}`
   }
-  if (call.name === 'find_files') return `查找文件 ${project}${args.pattern ?? ''}${args.path && args.path !== '.' ? `（${args.path}）` : ''}`
+  if (call.name === 'Glob') return `查找文件 ${project}${args.pattern ?? ''}${args.path && args.path !== '.' ? `（${args.path}）` : ''}`
   if (call.name === 'list_files') return `列出 ${project}${args.path && args.path !== '.' ? args.path : '根目录'}`
   return `调用 ${call.name}`
 }

@@ -8,7 +8,7 @@ from pathlib import Path
 from app.projects.authorized import AuthorizedProjects
 from app.projects.profile import ProjectProfile, detect_profile
 from app.tools.code_tools import (
-    DEFAULT_FIND_LIMIT, DEFAULT_SEARCH_LIMIT, CodeWorkspace, is_blocked_name,
+    DEFAULT_READ_LINES, CodeWorkspace, is_blocked_name,
 )
 
 MAX_OPEN_PROJECTS = 5
@@ -289,32 +289,45 @@ class ProjectSet:
             lines.append(f"当前已打开：{'、'.join(self._open)}；调用其他工具时用 project 参数指定项目")
         return "\n".join(lines)
 
+    def fix_path(self, target: OpenProject, path: str | None) -> str | None:
+        """模型常把项目简称写进路径（如“简称/src”“简称:src”或只写简称）：路径在项目中不存在时去掉这部分。"""
+        if not path or Path(path).is_absolute() or (target.workspace.root / path).exists():
+            return path
+        for name in sorted({*self._open, *(Path(item.workspace.root).name for item in self._open.values())},
+                           key=len, reverse=True):
+            if path == name:
+                return "."
+            for separator in ("/", ":"):
+                if path.startswith(name + separator):
+                    return path[len(name) + 1:].lstrip("/") or "."
+        return path
+
     def tool_list(self, path: str = ".", project: str | None = None) -> str:
         target = self.resolve(project)
-        return f"项目：{target.alias}\n{target.workspace.list_files(path)}"
+        return f"项目：{target.alias}\n{target.workspace.list_files(self.fix_path(target, path))}"
 
-    def tool_read(self, path: str, start: int = 1, end: int | None = None, project: str | None = None) -> str:
+    def tool_read(self, file_path: str, offset: int = 1, limit: int = DEFAULT_READ_LINES, project: str | None = None) -> str:
         target = self.resolve(project)
-        return f"项目：{target.alias}\n{target.workspace.read_file(path, start, end)}"
+        return f"项目：{target.alias}\n{target.workspace.read(self.fix_path(target, file_path), offset, limit)}"
 
-    def tool_search(self, query: str, project: str | None = None, path: str = ".", glob: str | None = None,
-                    regex: bool = False, case_sensitive: bool = False, context: int = 0, output: str = "content",
-                    limit: int = DEFAULT_SEARCH_LIMIT) -> str:
-        options = dict(path=path, glob=glob, regex=regex, case_sensitive=case_sensitive, context=context,
-                       output=output, limit=limit)
+    def tool_grep(self, pattern: str, project: str | None = None, path: str = ".", **options) -> str:
+        """未指定项目且打开了多个项目时逐个搜索，路径前加项目简称；搜索全部项目时不更新“最近使用”。"""
+        def run(target: OpenProject, label: str = "") -> str:
+            return target.workspace.grep(pattern, path=self.fix_path(target, path) or ".", label=label, **options)
+
         if project or len(self._open) <= 1:
             target = self.resolve(project)
-            return f"项目：{target.alias}\n{target.workspace.search(query, **options)}"
-        # 未指定项目且打开了多个项目：逐个搜索，路径前加项目简称；搜索全部项目时不更新“最近使用”。
-        return self._each_project(lambda target: target.workspace.search(query, label=f"{target.alias}:", **options),
-                                  "在已打开的项目中未找到匹配内容。")
+            return f"项目：{target.alias}\n{run(target)}"
+        return self._each_project(lambda target: run(target, f"{target.alias}:"), "在已打开的项目中未找到匹配内容。")
 
-    def tool_find(self, pattern: str, project: str | None = None, path: str = ".", limit: int = DEFAULT_FIND_LIMIT) -> str:
+    def tool_glob(self, pattern: str, project: str | None = None, path: str = ".") -> str:
+        def run(target: OpenProject, label: str = "") -> str:
+            return target.workspace.glob(pattern, self.fix_path(target, path) or ".", label=label)
+
         if project or len(self._open) <= 1:
             target = self.resolve(project)
-            return f"项目：{target.alias}\n{target.workspace.find_files(pattern, path, limit)}"
-        return self._each_project(lambda target: target.workspace.find_files(pattern, path, limit, label=f"{target.alias}:"),
-                                  "在已打开的项目中未找到匹配的文件。")
+            return f"项目：{target.alias}\n{run(target)}"
+        return self._each_project(lambda target: run(target, f"{target.alias}:"), "在已打开的项目中未找到匹配的文件。")
 
     def _each_project(self, run, empty: str) -> str:
         results: list[str] = []
