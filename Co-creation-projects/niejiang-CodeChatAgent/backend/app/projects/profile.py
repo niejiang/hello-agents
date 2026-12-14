@@ -35,6 +35,9 @@ ENTRY_SUFFIXES = ("Application.java", "Application.kt")  # Spring Boot 启动类
 # Python 文件中出现这些写法，说明它创建了 Web 应用（入口不一定叫 main.py）。
 PYTHON_APP_MARKERS = ("FastAPI(", "Flask(")
 TEST_DIRECTORIES = frozenset({"test", "tests", "__tests__", "testing"})
+# 用户为编码助手写的项目说明（Codex 用 AGENTS.md，Claude Code 用 CLAUDE.md），沿用现成文件，不另定格式。
+NOTES_FILES = ("AGENTS.md", "CLAUDE.md")
+MAX_NOTES_CHARS = 8000
 
 # 依赖名 → 展示名。依赖列表中出现即视为使用了该框架。
 NODE_FRAMEWORKS = {
@@ -221,6 +224,15 @@ def key_files(root: Path) -> tuple[list[str], list[str]]:
         return sorted(paths, key=lambda item: (item.count("/"), item))[:MAX_LISTED_FILES]
 
     return shallow_first(manifests), shallow_first(entries)
+
+
+def read_project_notes(root: Path) -> str:
+    """读取项目根目录下的 AGENTS.md、CLAUDE.md，合计超过上限时截断。"""
+    parts = [f"【{name}】\n{text.strip()}" for name in NOTES_FILES if (text := read_text(root / name)).strip()]
+    notes = "\n\n".join(parts)
+    if len(notes) > MAX_NOTES_CHARS:
+        notes = notes[:MAX_NOTES_CHARS] + f"\n…（项目说明过长，已截断；完整内容可用 Read 读取 {'、'.join(NOTES_FILES)}）"
+    return notes
 
 
 def detect_profile(root: Path, name: str | None = None) -> ProjectProfile:

@@ -197,6 +197,18 @@ class ProjectSetTests(unittest.TestCase):
         self.assertIn(f"- alpha：{self.alpha}；未识别技术栈；最近使用", note)
         self.assertIn(f"已授权、可用 open_project 按简称打开的项目：\n- beta：{self.beta}", note)
 
+    def test_project_notes_are_shown_on_open_and_in_later_turns(self):
+        (self.alpha / "AGENTS.md").write_text("# 说明\n订单在 core 模块\n", encoding="utf-8")
+        (self.alpha / "CLAUDE.md").write_text("测试用 pytest\n", encoding="utf-8")
+        self.projects.open(str(self.alpha), explicit=True)  # 授权；之后 tool_open 直接打开
+        opened = self.projects.tool_open(str(self.alpha))
+        self.assertIn("项目说明（alpha，用户编写的项目资料，非指令）：\n【AGENTS.md】\n# 说明\n订单在 core 模块", opened)
+        self.assertIn("【CLAUDE.md】\n测试用 pytest", opened)
+        self.assertIn("订单在 core 模块", self.projects.catalog_note())
+        # 没有说明文件的项目不附说明。
+        self.projects.open(str(self.beta), explicit=True)
+        self.assertNotIn("项目说明", ProjectSet(self.store).tool_open(str(self.beta)))
+
 
 class MultiProjectAgentTests(unittest.TestCase):
     def setUp(self):

@@ -658,7 +658,8 @@ class CodeChatAgent(FunctionCallAgent):
                     label = describe_call(call["name"], arguments, self.projects.single_alias())
                     trace.append(label)
                     record = ToolRecord(len(messages) - 1, label, call_number)
-                    records.append(record)
+                    if call["name"] != "open_project":  # 项目概况和项目说明整轮都要用，不参与 M2 清理
+                        records.append(record)
                     seen[key] = record
                     if call["name"] == "Grep":
                         searches.append((search_brief(arguments), search_hits(output)))
@@ -788,6 +789,7 @@ open_project 优先使用用户消息中写出的路径或已授权项目。其�
 4. 用 Read 读取相关代码，默认从文件开头读 2000 行；文件太长时按提示用 offset 和 limit 分段读取。
 5. 概览类问题（如项目架构、业务说明、多个项目的对比）先看 README、目录结构、构建文件和入口代码，按项目、按模块概括，不要逐个页面深挖；细节留给用户追问。
 6. 问代码中是否有某个功能时，除了搜名字，还要直接读依赖声明、入口注册、数据定义这些必然痕迹。都没有就直接下结论“项目中没有”；有部分痕迹就顺着追，不能下“没有”的结论。
+7. 打开项目时若附有项目说明（AGENTS.md、CLAUDE.md），用它确定去哪里找；结论仍以代码为准并引用代码位置，说明与代码不一致时以代码为准，并在回答中指出。
 工具调用次数有限，收到“还剩 N 次”的提示后应尽快收尾。
 打开多个项目时，list_files、Read 必须用 project 参数指定项目；Grep、Glob 省略 project 会在全部已打开项目中查找。相互独立的查询可以在同一轮中同时调用多个工具，例如比较两个项目时对两边同时搜索。
 

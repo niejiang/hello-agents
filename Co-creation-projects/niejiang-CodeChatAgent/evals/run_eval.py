@@ -270,6 +270,20 @@ def print_failures(records: list[dict[str, Any]]) -> None:
                 print(f"    {c['type']} {c['score']:.2f}×{c['weight']:g}：{c['detail']}")
 
 
+def inject_agents_md(root: Path, source: Path | None) -> None:
+    """快照只含仓库已跟踪的文件；评测项目说明的效果时，把说明文件放进快照根目录。
+
+    放入时在快照目录外留下标记，之后不指定 --agents-md 运行时据此移除，避免影响对照组。
+    """
+    target, marker = root / "AGENTS.md", root.parent / ".agents-md-injected"
+    if source is not None:
+        target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+        marker.write_text(str(source), encoding="utf-8")
+    elif marker.exists():
+        target.unlink(missing_ok=True)
+        marker.unlink()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="CodeChatAgent 评测")
     parser.add_argument("suite", type=Path)
@@ -285,6 +299,8 @@ def main() -> None:
                         help='本次运行覆盖被测模型的 LLM_EXTRA_BODY，用于对比实验，如 \'{"enable_thinking": true}\'')
     parser.add_argument("--workers", type=int, default=1,
                         help="同时运行的题数（判分也按此并发）；默认 1 即串行。同一会话的多轮追问始终按顺序在一个线程里跑")
+    parser.add_argument("--agents-md", type=Path, default=None,
+                        help="把该文件作为项目说明 AGENTS.md 放进快照根目录后再评测；不指定时移除此前放入的说明")
     parser.add_argument("--heads", action="store_true", help="只显示各仓库当前提交")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
@@ -296,6 +312,7 @@ def main() -> None:
         return
 
     root = ensure_snapshot(spec)
+    inject_agents_md(root, args.agents_md)
     index = FileIndex(root)
     cases = [c for c in suite["cases"] if not args.only or c["id"] in args.only.split(",")]
     # 判分标准应固定，不随被测 agent 的配置（如是否开启思考）变化，因此默认使用单独的判分配置。
@@ -320,6 +337,7 @@ def main() -> None:
         model = os.environ["LLM_MODEL_ID"]
         meta = {"suite": suite["name"], "model": model, "extra_body": os.environ.get("LLM_EXTRA_BODY", ""),
                 "agent": agent_version(), "snapshot": spec.digest(),
+                "agents_md": args.agents_md.name if args.agents_md else "",
                 "started": datetime.now().isoformat(timespec="seconds"), "repeat": args.repeat}
         # 并发时单题耗时会变长，与串行运行的耗时不能直接比较，因此记下并发数。
         meta["workers"] = args.workers
