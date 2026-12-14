@@ -188,15 +188,16 @@ cases:
     title: 留出题·说法不同但功能存在（对话自动命名）
     question: 项目 {project} 中，新对话在侧边栏显示的名字是怎么自动起的？
     reference: |
-      代码里叫标题（title）。backend/app/services/titles.py 用 LLM_TITLE_MODEL_ID 配置的模型根据第一个问题生成标题，
-      chat_service.py 的 _start_title 在后台线程中调用（约第 174～197 行），生成后保存为对话标题；
-      未配置标题模型或生成失败时，沿用截断后的问题作为标题。用户也可以手动重命名（PATCH /api/sessions/{id}）。
+      代码里叫标题（title）。backend/app/storage/chat_store.py 的 make_title（约第 64～67 行）取第一个问题的第一行，
+      超过 MAX_TITLE_CHARS（40）个字符时截断并加“…”；save_exchange 保存第一轮问答时，
+      仅在标题为空的情况下写入（约第 160～161 行）。用户也可以手动重命名（PATCH /api/sessions/{id}）。
+      注意：快照所在提交中没有用模型生成标题的功能。
     checks:
-      - contains_any: [titles.py, _start_title, create_title_generator, LLM_TITLE_MODEL_ID]
+      - contains_any: [make_title, MAX_TITLE_CHARS, chat_store.py]
         weight: 2
       - judge:
-          - 说明标题由模型根据第一个问题生成
-          - 说明未配置标题模型或生成失败时用截断的问题作为标题
+          - 说明标题取自第一个问题（第一行），过长时截断
+          - 说明只在第一轮、标题为空时自动写入，之后可手动重命名
           - 没有得出项目中没有自动命名的结论
         weight: 3
       - max_tool_calls: 10
