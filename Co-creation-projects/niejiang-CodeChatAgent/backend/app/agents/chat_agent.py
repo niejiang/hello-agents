@@ -20,7 +20,7 @@ from hello_agents.agents import FunctionCallAgent
 from app.projects.authorized import AuthorizedProjects
 from app.projects.permissions import ALLOW, STOPPED, TIMEOUT, PermissionBroker
 from app.projects.project_set import ProjectSet
-from app.tools.code_tools import DEFAULT_READ_LINES, create_code_registry
+from app.tools.code_tools import DEFAULT_READ_LINES, PLAN_TOOL, create_code_registry
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +181,18 @@ def describe_call(name: str, arguments: dict[str, Any], default_project: str | N
         return f"{where}记住了“{arguments.get('text', '')}”"
     if name == "forget":
         return f"{where}删除了第 {arguments.get('number', '?')} 条记住的内容"
+    if name == PLAN_TOOL:
+        return "更新了计划"
     return f"调用了 {name}"
+
+
+def plan_finished(arguments: str | None) -> bool:
+    """update_plan 的参数中所有步骤都已完成。"""
+    try:
+        plan = json.loads(arguments or "{}").get("plan")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(plan, list) and bool(plan) and all(isinstance(i, dict) and i.get("status") == "completed" for i in plan)
 
 
 def summarize_result(output: str) -> dict[str, Any]:
@@ -574,6 +585,10 @@ class CodeChatAgent(FunctionCallAgent):
         call_number = 0
         duplicates = 0
         progress_notes = 0
+        # 计划更新次数：计划不读代码，不计入调用次数和进度提醒，单独统计。
+        plan_updates = 0
+        # 模型常在写完回答的同一条消息里把计划标记为全部完成；这段正文属于回答，不能当作中间过程丢掉。
+        plan_answers: list[str] = []
         cleared_total = 0
         answer = ""
         limited = False
@@ -634,8 +649,10 @@ class CodeChatAgent(FunctionCallAgent):
             elif held:
                 yield {"type": "text_delta", "text": held}
             if not calls or force_answer:
-                answer = content
+                answer = "\n\n".join(part for part in [*plan_answers, content] if part.strip()) if plan_answers else content
                 break
+            if content.strip() and all(call["name"] == PLAN_TOOL for call in calls) and plan_finished(calls[-1]["arguments"]):
+                plan_answers.append(content)
 
             assistant: dict[str, Any] = {
                 "role": "assistant",
@@ -655,7 +672,11 @@ class CodeChatAgent(FunctionCallAgent):
                 if should_stop():
                     yield {"type": "stopped"}
                     return
-                call_number += 1
+                planning = call["name"] == PLAN_TOOL
+                if planning:
+                    plan_updates += 1
+                else:
+                    call_number += 1
                 arguments = self._parse_function_call_arguments(call["arguments"])
                 valid = INVALID_ARGUMENTS not in arguments
                 shown = arguments if valid else call["arguments"]
@@ -686,7 +707,7 @@ class CodeChatAgent(FunctionCallAgent):
                 for profile in self.projects.drain_opened():
                     yield {"type": "project_opened", **profile.to_dict()}
                 messages.append({"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": output})
-                if valid and not duplicate:
+                if valid and not duplicate and not planning:
                     label = describe_call(call["name"], arguments, self.projects.single_alias())
                     trace.append(label)
                     record = ToolRecord(len(messages) - 1, label, call_number)
@@ -730,6 +751,7 @@ class CodeChatAgent(FunctionCallAgent):
             "cleared_tool_results": cleared_total,
             "duplicate_calls": duplicates,
             "progress_notes": progress_notes,
+            "plan_updates": plan_updates,
             "tokens_per_char": round(self.context.tokens_per_char, 4),
         }
         logger.info("本轮用量 %s，上下文 %s", usage, context)
@@ -828,6 +850,9 @@ open_project 优先使用用户消息中写出的路径或已授权项目。其�
 【项目记忆】只在用户明确要求时增删，不要主动记：
 - 用户要求记住某条项目知识时，涉及代码事实的（用了什么技术、文件在哪、功能怎么实现）先查代码：相符再用 remember 按 code 记；查到矛盾或查不到，都算不相符，要告诉用户代码实际怎么做，暂不记，用户坚持再记。只有术语含义、团队叫法、模块的历史和取舍这类代码里本来就看不出的内容，才直接按 user 记。
 - 用户要求忘掉时，按项目说明中“记住的内容”的序号用 forget 删除。
+
+【计划】问题包含多个子问题，或要沿调用链跨多处追踪时，先用 update_plan 列出计划再查；单点定位、判断有没有某个功能，不建计划。
+- 查的过程中发现新线索（如另一条调用路径），补一步；不再相关的步骤删掉。每完成一步更新一次，全部完成就作答，不再扩大查找范围。
 
 【回答】
 1. 先给结论：开头一两句直接回答问题，结论要明确，不用“可能”“似乎”之类的含糊说法；确实无法确定时，说明还缺什么证据。流程、调用链、架构类问题，在开头用一行箭头图给出全貌，再分段展开；定位类问题开头直接给出文件和行号，不展开调用链，除非用户问到。

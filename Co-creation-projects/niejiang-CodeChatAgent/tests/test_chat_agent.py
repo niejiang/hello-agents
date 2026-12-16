@@ -141,7 +141,7 @@ class ChatAgentTests(unittest.TestCase):
         self.assertTrue(request["stream"])
         self.assertEqual(request["stream_options"], {"include_usage": True})
         schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in request["tools"]}
-        self.assertEqual(set(schemas), {"open_project", "list_files", "Grep", "Glob", "Read", "remember", "forget"})
+        self.assertEqual(set(schemas), {"open_project", "list_files", "Grep", "Glob", "Read", "remember", "forget", "update_plan"})
         self.assertTrue(all(schema["additionalProperties"] is False for schema in schemas.values()))
         self.assertEqual(schemas["Read"]["properties"]["offset"]["minimum"], 1)
         self.assertEqual(schemas["Grep"]["properties"]["output_mode"]["enum"], ["files_with_matches", "content", "count"])
@@ -429,6 +429,27 @@ class ChatAgentTests(unittest.TestCase):
         self.assertRegex(note, r"有匹配：“foo” \d+ 处")
         self.assertEqual(done["context"]["progress_notes"], 1)
 
+    def test_plan_updates_are_not_counted_as_code_calls(self):
+        """update_plan 不读代码：不计入进度提醒的调用次数，也不写进历史中的工具摘要，单独统计更新次数。"""
+        plan = json.dumps({"plan": [{"step": "搜索入口", "status": "in_progress"}, {"step": "读实现", "status": "pending"}]})
+        search = lambda q: ("Grep", json.dumps({"pattern": q}))  # noqa: E731
+        calls = [("p1", "update_plan", plan)] + [(f"a{i}", *search(f"nothing{i}")) for i in range(9)]
+        completions = self.use(tool_round(*calls), [chunk("回答")])
+        done = self.events(iterations=30)[-1]
+        results = [m["content"] for m in self.tool_messages(completions.requests[1])]
+        self.assertTrue(results[0].startswith("计划已更新（完成 0/2）"))
+        self.assertFalse(any("进度提醒" in c for c in results))
+        self.assertEqual(done["context"]["plan_updates"], 1)
+        self.assertNotIn("计划", self.agent.turns[-1].tool_summary)
+
+    def test_answer_written_with_final_plan_update_is_kept(self):
+        """回答正文和“计划全部完成”的 update_plan 在同一条消息里时，正文计入最终回答。"""
+        done_plan = json.dumps({"plan": [{"step": "看入口", "status": "completed"}]})
+        first = [chunk("完整的分析正文")] + tool_round(("p1", "update_plan", done_plan))
+        self.use(first, [chunk("如需细节可以追问。")])
+        done = self.events()[-1]
+        self.assertEqual(done["answer"], "完整的分析正文\n\n如需细节可以追问。")
+
     def test_narrower_search_after_complete_miss_is_skipped(self):
         """全项目搜索确认没有匹配后，同一内容在子目录或某类文件中再搜不执行；有匹配、
         匹配方式不同（不区分大小写、跨行）时照常执行。"""
@@ -507,7 +528,7 @@ class ChatAgentTests(unittest.TestCase):
         """未打开项目时工具集不变，文件工具提示先打开项目；用户消息不附加空的项目清单。"""
         with patch.dict("os.environ", ENV):
             agent = create_chat_agent(None)
-        self.assertEqual(len(agent._build_tool_schemas()), 7)
+        self.assertEqual(len(agent._build_tool_schemas()), 8)
         agent.llm._client = self.agent.llm._client
         completions = FakeCompletions([tool_round(("c1", "Read", json.dumps({"file_path": "a.py"}))), [chunk("请提供路径")]])
         agent.llm._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))

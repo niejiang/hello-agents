@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from app.tools.code_tools import CodeWorkspace
+from app.tools.code_tools import CodeWorkspace, update_plan
 
 
 class CodeWorkspaceTests(unittest.TestCase):
@@ -206,3 +206,19 @@ class SearchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlanToolTests(unittest.TestCase):
+    def test_reports_progress_and_completion(self):
+        text = update_plan([{"step": "看依赖", "status": "completed"}, {"step": "看入口", "status": "in_progress"}])
+        self.assertIn("完成 1/2", text)
+        self.assertIn("[→] 看入口", text)
+        done = update_plan([{"step": "看依赖", "status": "completed"}])
+        self.assertIn("全部完成", done)
+
+    def test_rejects_invalid_plans(self):
+        for plan in ([], [{"step": "", "status": "pending"}], [{"step": "a", "status": "done"}],
+                     [{"step": "a", "status": "in_progress"}, {"step": "b", "status": "in_progress"}]):
+            with self.assertRaises(ValueError):
+                update_plan(plan)
+

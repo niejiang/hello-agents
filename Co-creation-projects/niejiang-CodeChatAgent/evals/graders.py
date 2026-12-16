@@ -9,7 +9,7 @@
 - regex / not_regex：正则
 - location：指出了正确的代码位置（文件 + 覆盖目标行的行号或行范围，两种引用写法都认）
 - citations_valid：回答中引用的“路径:行号”在快照中真实存在、行号不超过文件总行数
-- max_tool_calls：工具调用次数不超过上限（超过上限、不到两倍得 0.5）
+- max_tool_calls：工具调用次数不超过上限（不含计划工具 update_plan）（超过上限、不到两倍得 0.5）
 - first_tool：第一个工具调用必须是指定工具（例如先 open_project）
 - called_tool / not_called_tool：本题调用过 / 没有调用过指定工具（例如 remember）
 模型判分的检查项：
@@ -27,6 +27,8 @@ from typing import Any, Callable
 
 # 路径以字母、数字或 . 开头，且前面不能是路径字符，避免把网址（http://x.com:80）当成引用；
 # 允许前面是 “:”，以支持带项目简称的写法（my-agent:src/tools.ts:42）。
+# 计划工具的名字（与 backend/app/tools/code_tools.py 的 PLAN_TOOL 一致）。
+PLAN_TOOL = "update_plan"
 CITATION = re.compile(r"(?<![\w.\-/])([\w.][\w.\-/]*\.[A-Za-z0-9]+):(\d+)(?:[-~～–](\d+))?")
 # 文字写法：文件路径，或“第 271-311 行”“第 **297** 行”。
 PATH_OR_LINES = re.compile(
@@ -175,11 +177,12 @@ def grade_code_check(check: dict[str, Any], transcript: Transcript, index: FileI
             return CheckResult(kind, 1.0, weight, f"定位正确：{p}:{a}" + (f"-{b}" if b != a else ""))
         return CheckResult(kind, 0.0, weight, f"未定位到 {target} 第 {low}～{high} 行")
     if kind == "max_tool_calls":
-        count = len(transcript.tools)
+        count = len(code_calls(transcript.tools))
         score = 1.0 if count <= value else 0.5 if count <= 2 * value else 0.0
         return CheckResult(kind, score, weight, f"调用 {count} 次（上限 {value}）")
     if kind == "first_tool":
-        first = transcript.tools[0]["name"] if transcript.tools else None
+        calls = code_calls(transcript.tools)
+        first = calls[0]["name"] if calls else None
         ok = first is None or first == value
         return CheckResult(kind, float(ok), weight, f"第一个工具：{first}")
     if kind in ("called_tool", "not_called_tool"):
@@ -204,6 +207,14 @@ def grade_code_check(check: dict[str, Any], transcript: Transcript, index: FileI
         return CheckResult(kind, score, weight, detail)
     raise ValueError(f"未知的检查项：{kind}")
 
+
+def code_calls(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """查代码的工具调用：计划工具（update_plan）不读代码，不计入调用次数和“第一个工具”。"""
+    return [tool for tool in tools if tool.get("name") != PLAN_TOOL]
+
+
+JUDGE_MISSING = "判分模型未给出结果"
+JUDGE_ATTEMPTS = 3
 
 JUDGE_PROMPT = """你是严格的代码问答评测员。根据“参考事实”逐条判断“待评回答”是否满足每个评分要点。
 
@@ -238,8 +249,11 @@ def grade_judge(check: dict[str, Any], transcript: Transcript, reference: str,
     prompt = JUDGE_PROMPT.format(
         question=transcript.question, reference=reference.strip() or "（无）",
         points="\n".join(f"{i}. {p}" for i, p in enumerate(points, 1)), answer=transcript.answer)
-    raw = complete(prompt)
-    items = parse_judge(raw, len(points))
+    # 判分模型偶尔漏给某些要点（或输出无法解析），重试几次，避免把判分失败记成 0 分。
+    for _ in range(JUDGE_ATTEMPTS):
+        items = parse_judge(complete(prompt), len(points))
+        if not any(i["reason"] == JUDGE_MISSING for i in items):
+            break
     for item, point in zip(items, points):
         item["text"] = point
     score = sum(i["score"] for i in items) / len(points)
@@ -261,7 +275,7 @@ def parse_judge(raw: str, count: int) -> list[dict[str, Any]]:
         except (KeyError, TypeError, ValueError):
             continue
         by_point[point] = {"point": point, "score": min(1.0, max(0.0, score)), "reason": str(item.get("reason", ""))}
-    return [by_point.get(i, {"point": i, "score": 0.0, "reason": "判分模型未给出结果"}) for i in range(1, count + 1)]
+    return [by_point.get(i, {"point": i, "score": 0.0, "reason": JUDGE_MISSING}) for i in range(1, count + 1)]
 
 
 def grade_case(case: dict[str, Any], transcript: Transcript, index: FileIndex | None,

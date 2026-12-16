@@ -571,6 +571,38 @@ class CodeTool(Tool):
         return result
 
 
+PLAN_TOOL = "update_plan"
+PLAN_STATUSES = ("pending", "in_progress", "completed")
+PLAN_STATUS_MARKS = {"pending": "[ ]", "in_progress": "[→]", "completed": "[x]"}
+MAX_PLAN_STEPS = 10
+
+
+def update_plan(plan: list[Any], explanation: str | None = None) -> str:
+    """记录本轮的查找计划（与 Claude Code 的 TodoWrite、Codex 的 update_plan 相同：每次提交完整清单）。
+
+    工具本身不保存状态，也不执行任何操作：计划写在调用参数里，留在上下文末尾，模型每一步都能看到还剩什么。
+    """
+    if not isinstance(plan, list) or not plan:
+        raise ValueError("plan 至少要有一项")
+    if len(plan) > MAX_PLAN_STEPS:
+        raise ValueError(f"plan 最多 {MAX_PLAN_STEPS} 项，请合并相近的步骤")
+    steps = []
+    for item in plan:
+        if not isinstance(item, dict) or not str(item.get("step", "")).strip() or item.get("status") not in PLAN_STATUSES:
+            raise ValueError("plan 的每一项需要 step（非空）和 status（pending、in_progress 或 completed）")
+        steps.append((str(item["step"]).strip(), item["status"]))
+    if sum(status == "in_progress" for _, status in steps) > 1:
+        raise ValueError("同一时间只能有一项是 in_progress")
+    done = sum(status == "completed" for _, status in steps)
+    lines = [f"计划已更新（完成 {done}/{len(steps)}）："]
+    lines += [f"{PLAN_STATUS_MARKS[status]} {step}" for step, status in steps]
+    if done == len(steps):
+        lines.append("计划已全部完成：根据已查到的内容作答，不要再扩大查找范围。")
+    else:
+        lines.append("继续执行进行中的一项；完成后更新计划。")
+    return "\n".join(lines)
+
+
 PROJECT_PARAMETER_DESCRIPTION = "已打开项目的简称；只打开了一个项目时可省略，打开多个项目时必须指定"
 
 
@@ -693,6 +725,30 @@ def create_code_registry(projects: "ProjectSet") -> ToolRegistry:
             operation=projects.tool_read,
             constraints={"project": {"maxLength": 200}, "file_path": {"minLength": 1, "maxLength": 1024},
                          "offset": {"minimum": 1}, "limit": {"minimum": 1}},
+        )
+    )
+    registry.register_tool(
+        CodeTool(
+            name=PLAN_TOOL,
+            description=(
+                "记录本轮的查找计划，界面会显示给用户。问题包含多个子问题、或要沿调用链跨多处追踪时使用；"
+                "每完成一步就提交更新后的完整清单，同一时间只有一项 in_progress；"
+                "发现新线索可以补步骤。全部完成后作答。单点定位、判断有没有某个功能时不要用。"
+            ),
+            parameters=[
+                ToolParameter(name="plan", type="array",
+                              description="完整的计划清单，每项是 {step: 一句话说明要查什么, status: pending | in_progress | completed}"),
+                ToolParameter(name="explanation", type="string", description="可选：计划有调整时说明原因", required=False),
+            ],
+            operation=update_plan,
+            constraints={
+                "plan": {"minItems": 1, "maxItems": MAX_PLAN_STEPS, "items": {
+                    "type": "object",
+                    "properties": {"step": {"type": "string", "minLength": 1, "maxLength": 200},
+                                   "status": {"type": "string", "enum": list(PLAN_STATUSES)}},
+                    "required": ["step", "status"], "additionalProperties": False}},
+                "explanation": {"maxLength": 300},
+            },
         )
     )
     registry.register_tool(

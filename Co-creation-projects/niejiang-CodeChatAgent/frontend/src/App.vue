@@ -21,7 +21,11 @@ type Part =
   | { kind: 'tools'; calls: ToolCall[] }
   | { kind: 'notice'; text: string }
   | { kind: 'project'; name: string; stack: string[]; path: string }
+  | PlanPart
   | PermissionPart
+// 模型用 update_plan 记录的查找计划：每个回答只显示一份，后续更新在原位置替换。
+type PlanStep = { step: string; status: 'pending' | 'in_progress' | 'completed' }
+type PlanPart = { kind: 'plan'; steps: PlanStep[] }
 // 模型推断出的路径需要用户确认；deadline 为毫秒时间戳，用于显示剩余时间。
 type PermissionPart = { kind: 'permission'; id: string; path: string; deadline: number; state: 'pending' | PermissionDecision; sending: boolean }
 type UserMessage = { role: 'user'; text: string }
@@ -333,6 +337,13 @@ function formatMeta(reply: AssistantMessage, event: Extract<ChatEvent, { type: '
 
 class StreamError extends Error {}
 
+function planSteps(args: unknown): PlanStep[] {
+  const plan = (args as { plan?: unknown } | null)?.plan
+  if (!Array.isArray(plan)) return []
+  return plan.filter((item): item is PlanStep =>
+    typeof item?.step === 'string' && ['pending', 'in_progress', 'completed'].includes(item?.status))
+}
+
 // live 为 false 时为重放历史，不触发界面上的额外请求。
 function applyEvent(reply: AssistantMessage, event: ChatEvent, live = true) {
   const last = lastPart(reply)
@@ -348,6 +359,15 @@ function applyEvent(reply: AssistantMessage, event: ChatEvent, live = true) {
       scheduleRender(reply)
       break
     case 'tool_start': {
+      if (event.name === 'update_plan') {
+        const steps = planSteps(event.arguments)
+        if (!steps.length) break
+        const plan = reply.parts.find((part): part is PlanPart => part.kind === 'plan')
+        if (plan) plan.steps = steps
+        else reply.parts.push({ kind: 'plan', steps })
+        scrollToBottom()
+        break
+      }
       const call: ToolCall = { id: event.id, name: event.name, arguments: event.arguments, status: 'running' }
       if (last?.kind === 'tools') last.calls.push(call)
       else reply.parts.push({ kind: 'tools', calls: [call] })
@@ -746,6 +766,14 @@ onBeforeUnmount(() => { window.clearInterval(ticker); window.clearTimeout(stopTi
                   <p v-else-if="part.kind === 'permission'" :class="['permission-note', `is-${part.state}`]" :title="part.path">
                     {{ PERMISSION_NOTES[part.state as PermissionDecision] }} <code>{{ baseName(part.path) }}</code>
                   </p>
+                  <section v-else-if="part.kind === 'plan'" class="plan" aria-label="查找计划">
+                    <div class="plan-title">查找计划 {{ part.steps.filter(s => s.status === 'completed').length }}/{{ part.steps.length }}</div>
+                    <ol>
+                      <li v-for="(item, n) in part.steps" :key="n" :class="`is-${item.status}`">
+                        <span class="plan-mark" aria-hidden="true">{{ item.status === 'completed' ? '✓' : item.status === 'in_progress' ? '→' : '○' }}</span>{{ item.step }}
+                      </li>
+                    </ol>
+                  </section>
                   <p v-else-if="part.kind === 'project'" class="opened" :title="part.path">
                     <span :class="['project-dot', hue(part.name)]"></span>已打开项目 <b>{{ part.name }}</b>
                     <span class="opened-stack">{{ part.stack.join(' · ') || '未识别技术栈' }}</span>

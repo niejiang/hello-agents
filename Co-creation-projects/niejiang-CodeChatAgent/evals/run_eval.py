@@ -32,7 +32,7 @@ PROJECT_ROOT = EVALS_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT / "backend"))
 sys.path.insert(0, str(EVALS_DIR))
 
-from graders import FileIndex, Transcript, grade_case  # noqa: E402
+from graders import FileIndex, Transcript, code_calls, grade_case  # noqa: E402
 from presentation import check_presentation  # noqa: E402
 from snapshot import ProjectSpec, current_heads, ensure_snapshot  # noqa: E402
 
@@ -193,7 +193,9 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
             "title": runs[0]["title"],
             "score": round(statistics.mean(scores), 2),
             "min": min(scores), "max": max(scores),
-            "tools": round(statistics.mean(len(r["tools"]) for r in runs), 1),
+            # tools 只数查代码的调用；plans 是计划更新次数（update_plan）。
+            "tools": round(statistics.mean(len(code_calls(r["tools"])) for r in runs), 1),
+            "plans": round(statistics.mean(len(r["tools"]) - len(code_calls(r["tools"])) for r in runs), 1),
             # 费用由请求轮数决定：模型一次请求可并行发出多个工具调用。
             "requests": round(statistics.mean((r.get("usage") or {}).get("requests", 0) for r in runs), 1),
             "prompt_tokens": round(statistics.mean((r.get("usage") or {}).get("prompt_tokens", 0) for r in runs)),
@@ -205,7 +207,10 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
         "score": round(statistics.mean(c["score"] for c in cases.values()), 2) if cases else 0,
         "cost": round(sum(r["cost"] or 0 for r in records), 2),
         "seconds": round(sum(r["seconds"] for r in records), 1),
-        "tools": sum(len(r["tools"]) for r in records),
+        "tools": sum(len(code_calls(r["tools"])) for r in records),
+        "plans": sum(len(r["tools"]) - len(code_calls(r["tools"])) for r in records),
+        # 建了计划的回答所占比例，用来确认模型是否真的在用计划工具。
+        "planned_answers": round(sum(len(r["tools"]) > len(code_calls(r["tools"])) for r in records) / len(records), 2) if records else 0,
         "requests": sum((r.get("usage") or {}).get("requests", 0) for r in records),
         "duplicate_calls": sum((r.get("context") or {}).get("duplicate_calls", 0) for r in records),
         "reasoning_tokens": sum((r.get("usage") or {}).get("reasoning_tokens", 0) for r in records),
@@ -251,7 +256,7 @@ def print_report(summary: dict[str, Any], baseline: dict[str, Any] | None, curre
         print(f"{label:<18}{c['score']:>7.1f}{span:>12}{(b['score'] if b else ''):>7}{delta:>7}"
               f"{c['tools']:>6}{c.get('requests', 0):>6}{c['prompt_tokens']:>11}{hit:>6}{cost:>8}{c['seconds']:>7}")
     t = summary["total"]
-    line = (f"\n平均得分 {t['score']}  工具调用共 {t['tools']} 次  请求 {t.get('requests', 0)} 次  重复调用 {t.get('duplicate_calls', 0)} 次  思考 {t.get('reasoning_tokens', 0)} Token  "
+    line = (f"\n平均得分 {t['score']}  工具调用共 {t['tools']} 次  请求 {t.get('requests', 0)} 次  重复调用 {t.get('duplicate_calls', 0)} 次  计划更新 {t.get('plans', 0)} 次（建计划的回答 {t.get('planned_answers', 0):.0%}）  思考 {t.get('reasoning_tokens', 0)} Token  "
             f"费用约 {t['cost']} {currency}  耗时 {t['seconds']} 秒")
     if baseline:
         bt = baseline["summary"]["total"]

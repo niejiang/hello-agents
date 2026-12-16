@@ -45,6 +45,11 @@ class CodeCheckTests(unittest.TestCase):
         self.assertEqual(self.grade([{"max_tool_calls": 5}], "", tools=11)[0], 0)
         self.assertEqual(self.grade([{"first_tool": "open_project"}], "", tools=2, first="search_code")[0], 0)
 
+    def test_plan_tool_not_counted(self):
+        transcript = Transcript("问", "", [{"name": "update_plan"}, {"name": "open_project"}, {"name": "Grep"}])
+        _, results = grade_case({"checks": [{"max_tool_calls": 2}, {"first_tool": "open_project"}]}, transcript, None, None)
+        self.assertEqual([r.score for r in results], [1.0, 1.0])
+
     def test_judge_skipped_without_model(self):
         score, results = self.grade([{"number": 1}, {"judge": ["要点"]}], "1")
         self.assertEqual(score, 10)
@@ -55,6 +60,12 @@ class CodeCheckTests(unittest.TestCase):
         score, results = self.grade([{"judge": ["甲", "乙"]}], "回答", judge=lambda prompt: reply)
         self.assertEqual(score, 7.5)
         self.assertEqual(results[0].items[1]["text"], "乙")
+
+    def test_judge_retries_when_points_missing(self):
+        replies = iter(["无法解析", '{"items": [{"point": 1, "score": 1, "reason": "对"}]}'])
+        calls = []
+        score, _ = self.grade([{"judge": ["甲"]}], "回答", judge=lambda prompt: calls.append(1) or next(replies))
+        self.assertEqual((score, len(calls)), (10, 2))
 
     def test_parse_judge_fills_missing_points_with_zero(self):
         items = parse_judge("不是 JSON", 2)
